@@ -8,9 +8,11 @@ export { parseLuau } from './parser.js';
 export const DEFAULT_OPTIONS = Object.freeze({
   renameLocals: true,
   encodeStrings: true,
+  hideConstants: true,
   encodeNumbers: true,
   controlFlowFlattening: true,
   opaquePredicates: true,
+  antiTamper: true,
   minify: true,
 });
 
@@ -22,13 +24,8 @@ export function obfuscateLuau(source, userOptions = {}) {
   const startTime = performance.now();
   const options = { ...DEFAULT_OPTIONS, ...userOptions };
 
-  // 1. Lex + Parse to real Luau AST
   const ast = parseLuau(source);
-
-  // 2. Transform passes on AST
   const { ast: transformed, runtime, stats, nameGen } = transformAst(ast, options);
-
-  // 3. Emit valid Luau code with runtime wrapper
   const code = generateLuau(transformed, runtime, nameGen, options);
 
   const elapsedMs = Math.round((performance.now() - startTime) * 100) / 100;
