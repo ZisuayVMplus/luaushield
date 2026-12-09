@@ -38,6 +38,7 @@ app.post('/api/obfuscate', (req, res) => {
     }
 
     const safeOptions = {
+      useVM: options?.useVM !== false,
       renameLocals: options?.renameLocals !== false,
       encodeStrings: options?.encodeStrings !== false,
       hideConstants: options?.hideConstants !== false,
