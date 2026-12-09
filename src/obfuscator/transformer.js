@@ -1,17 +1,30 @@
 import crypto from 'node:crypto';
 import { LUAU_KEYWORDS } from './lexer.js';
 
-// Built-in Luau & Roblox Globals reserved so generated names never collide with them
 const RESERVED_NAMES = new Set([
   ...LUAU_KEYWORDS,
-  'game', 'workspace', 'script', 'shared', '_G', '_VERSION', 'self',
+  // Core Luau & Roblox Globals
+  'game', 'workspace', 'script', 'shared', '_G', '_VERSION', 'self', 'plugin',
   'task', 'math', 'string', 'table', 'bit32', 'utf8', 'os', 'coroutine', 'debug', 'buffer',
-  'Instance', 'Vector2', 'Vector3', 'CFrame', 'Color3', 'UDim', 'UDim2', 'Enum', 'BrickColor',
-  'Rect', 'Region3', 'Ray', 'RaycastParams', 'OverlapParams', 'TweenInfo', 'NumberSequence',
-  'ColorSequence', 'NumberRange', 'Random', 'DateTime', 'Font',
+  'Instance', 'Vector2', 'Vector3', 'Vector2int16', 'Vector3int16', 'CFrame', 'Color3',
+  'UDim', 'UDim2', 'Enum', 'BrickColor', 'Rect', 'Region3', 'Region3int16', 'Ray',
+  'RaycastParams', 'OverlapParams', 'TweenInfo', 'NumberSequence', 'NumberSequenceKeypoint',
+  'ColorSequence', 'ColorSequenceKeypoint', 'NumberRange', 'Random', 'DateTime', 'Font',
+  'PhysicalProperties', 'Axes', 'Faces', 'PathWaypoint', 'DockWidgetPluginGuiInfo',
+  'CatalogSearchParams', 'FloatCurveKey', 'RotationCurveKey', 'SharedTable',
   'print', 'warn', 'error', 'assert', 'pcall', 'xpcall', 'require', 'type', 'typeof',
   'pairs', 'ipairs', 'next', 'select', 'tonumber', 'tostring', 'rawget', 'rawset', 'rawequal',
   'rawlen', 'getmetatable', 'setmetatable', 'unpack', 'tick', 'time', 'wait', 'spawn', 'delay',
+  'elapsedTime', 'settings', 'UserSettings', 'version', 'gcinfo', 'newproxy',
+  // Common Roblox Executor (Delta, Wave, etc.) Globals
+  'getgenv', 'getrenv', 'getfenv', 'setfenv', 'hookfunction', 'hookmetamethod', 'getrawmetatable',
+  'setrawmetatable', 'setreadonly', 'isreadonly', 'newcclosure', 'islclosure', 'iscclosure',
+  'checkcaller', 'identifyexecutor', 'getexecutorname', 'cloneref', 'compareinstances',
+  'loadstring', 'request', 'http_request', 'Drawing', 'crypt', 'syn', 'fluxus',
+  'readfile', 'writefile', 'appendfile', 'isfile', 'isfolder', 'makefolder', 'delfile', 'delfolder',
+  'listfiles', 'setclipboard', 'getconnections', 'firesignal', 'firetouchinterest',
+  'fireclickdetector', 'fireproximityprompt', 'getgc', 'getinstances', 'getnilinstances',
+  'gethui', 'getcallingscript', 'getnamecallmethod', 'setnamecallmethod',
 ]);
 
 const BASE64_STANDARD = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
@@ -49,7 +62,6 @@ class NameGenerator {
   }
 }
 
-// ---------- AST Traversal Helpers ----------
 function transformExpr(node, visitor) {
   if (!node) return node;
   let current = node;
@@ -172,7 +184,7 @@ function transformBlock(stmts, visitor) {
   return visitor.block ? visitor.block(result) : result;
 }
 
-// ---------- Pass 1: Desugar Interpolated Strings ----------
+// Pass 1: Desugar Interpolated Strings
 function desugarInterpolation(ast, tostringVar) {
   let usedTostring = false;
 
@@ -190,7 +202,7 @@ function desugarInterpolation(ast, tostringVar) {
           chunks.push({
             type: 'CallExpression',
             callee: { type: 'Identifier', name: tostringVar },
-            args: [node.expressions[i]],
+            args: [{ type: 'ParenExpression', expression: node.expressions[i] }],
           });
         }
       }
@@ -215,7 +227,7 @@ function desugarInterpolation(ast, tostringVar) {
   return usedTostring;
 }
 
-// ---------- Pass 2: Lexical Scope Analysis & Local Renaming ----------
+// Pass 2: Lexical Scope Analysis & Safe Local Renaming
 function renameLocals(ast, nameGen) {
   let renamedCount = 0;
 
@@ -258,7 +270,6 @@ function renameLocals(ast, nameGen) {
         visitExpr(node.right, scope);
         break;
       case 'MemberExpression':
-        // Only rename base; NEVER rename .property
         visitExpr(node.base, scope);
         break;
       case 'IndexExpression':
@@ -270,7 +281,6 @@ function renameLocals(ast, nameGen) {
         for (const a of node.args) visitExpr(a, scope);
         break;
       case 'MethodCallExpression':
-        // Only rename base and args; NEVER rename :method
         visitExpr(node.base, scope);
         for (const a of node.args) visitExpr(a, scope);
         break;
@@ -280,7 +290,6 @@ function renameLocals(ast, nameGen) {
             visitExpr(field.key, scope);
             visitExpr(field.value, scope);
           } else {
-            // TableNamedKey key is a literal string property -> NEVER rename
             visitExpr(field.value, scope);
           }
         }
@@ -307,14 +316,12 @@ function renameLocals(ast, nameGen) {
     for (const stmt of stmts) {
       switch (stmt.type) {
         case 'LocalStatement':
-          // In Lua, RHS is evaluated BEFORE new locals enter scope
           for (const expr of stmt.init) visitExpr(expr, scope);
           for (const id of stmt.names) {
             id.name = scope.declare(id.name);
           }
           break;
         case 'LocalFunctionStatement': {
-          // Recursive local functions bind name before body
           stmt.name.name = scope.declare(stmt.name.name);
           const fnScope = new Scope(scope);
           for (const p of stmt.params) {
@@ -324,11 +331,9 @@ function renameLocals(ast, nameGen) {
           break;
         }
         case 'FunctionStatement': {
-          // Target base may be a local table or a global; properties/methods are untouched
           visitExpr(stmt.target, scope);
           const fnScope = new Scope(scope);
           if (stmt.isMethod) {
-            // Implicit `self` MUST NOT be renamed
             fnScope.declare('self', 'self');
           }
           for (const p of stmt.params) {
@@ -362,7 +367,6 @@ function renameLocals(ast, nameGen) {
           visitBlock(stmt.body, new Scope(scope));
           break;
         case 'RepeatStatement': {
-          // Lua rule: `until` condition can see locals declared inside `repeat`
           const repScope = new Scope(scope);
           visitBlock(stmt.body, repScope);
           visitExpr(stmt.condition, repScope);
@@ -400,7 +404,7 @@ function renameLocals(ast, nameGen) {
   return renamedCount;
 }
 
-// ---------- Pass 3: String Pool Encoding (Shuffled Base64 + Rolling XOR) ----------
+// Pass 3: String Pool Encoding (Shuffled Base64 + Rolling XOR)
 export function encodeBytesWithCipher(bytes, alphabet, key, mult, salt) {
   if (bytes.length === 0) return '';
   const encrypted = new Array(bytes.length);
@@ -434,7 +438,7 @@ function encodeStrings(ast, decoderFnName) {
   const alphabet = shuffleArray(BASE64_STANDARD.split('')).join('');
   const keyLen = randomInt(8, 16);
   const key = Array.from({ length: keyLen }, () => randomInt(1, 254));
-  const mult = randomInt(3, 29) | 1; // odd multiplier
+  const mult = randomInt(3, 29) | 1;
   const salt = randomInt(17, 239);
 
   const pool = [];
@@ -448,7 +452,7 @@ function encodeStrings(ast, decoderFnName) {
       let idx = dedup.get(sig);
       if (idx === undefined) {
         pool.push(encodeBytesWithCipher(node.bytes, alphabet, key, mult, salt));
-        idx = pool.length; // 1-based for Luau table indexing
+        idx = pool.length;
         dedup.set(sig, idx);
       }
       encodedRefs++;
@@ -468,8 +472,8 @@ function encodeStrings(ast, decoderFnName) {
   };
 }
 
-// ---------- Pass 4: Safe Number Encoding ----------
-function encodeNumbers(ast, bxorVar, decoderFnName) {
+// Pass 4: Safe Number Encoding
+function encodeNumbers(ast, bxorVar) {
   let encodedNumbers = 0;
   let usedBxor = false;
 
@@ -483,7 +487,6 @@ function encodeNumbers(ast, bxorVar, decoderFnName) {
       const strategy = randomInt(0, 2);
 
       if (strategy === 0) {
-        // bit32.bxor(n ^ k, k)
         usedBxor = true;
         const k = randomInt(0x100, 0xfffff);
         return {
@@ -497,9 +500,8 @@ function encodeNumbers(ast, bxorVar, decoderFnName) {
       }
 
       if (strategy === 1) {
-        // ((a + b) - c) == n
-        const c = randomInt(19, 997);
-        const a = randomInt(7, 400);
+        const c = randomInt(25, 997);
+        const a = randomInt(1, Math.min(400, n + c - 1));
         const b = n + c - a;
         return {
           type: 'ParenExpression',
@@ -520,7 +522,6 @@ function encodeNumbers(ast, bxorVar, decoderFnName) {
         };
       }
 
-      // ((q * m) + r) == n
       const m = randomInt(3, 19);
       const q = Math.floor(n / m);
       const r = n % m;
@@ -544,16 +545,13 @@ function encodeNumbers(ast, bxorVar, decoderFnName) {
     },
   });
 
-  // Avoid unused parameter lint
-  void decoderFnName;
   return { encodedNumbers, usedBxor };
 }
 
-// ---------- Pass 5: Safe Control Flow Flattening & Opaque Predicates ----------
+// Pass 5: Safe Control Flow Flattening & Opaque Predicates
 function makeOpaqueTrue() {
   const a = randomInt(3, 47);
   const b = randomInt(1, 29);
-  // ((a * a) + b) > 0 — always true, zero side effects
   return {
     type: 'BinaryExpression',
     operator: '>',
@@ -574,7 +572,6 @@ function makeOpaqueTrue() {
 
 function makeOpaqueFalse() {
   const a = randomInt(4, 90);
-  // ((a * 2) % 2) == 1 — always false, zero side effects
   return {
     type: 'BinaryExpression',
     operator: '==',
@@ -609,8 +606,6 @@ function hasDirectBreakOrContinue(stmts) {
 
 function canSafelyHoistLocals(stmts, localsAreUnique) {
   if (localsAreUnique) return true;
-  // When renaming is disabled, only flatten if no local name is declared twice in the block
-  // and no local is declared after statements that could reference an outer shadowed variable.
   const seen = new Set();
   for (const s of stmts) {
     if (s.type === 'LocalStatement') {
@@ -665,7 +660,8 @@ function flattenStatementList(stmts, nameGen, options, stats) {
     }
   }
 
-  if (normalized.length < 2) return stmts;
+  // Respect Luau's 200-local register limit on large scripts
+  if (hoisted.length > 80 || normalized.length < 2) return stmts;
 
   const stateVar = nameGen.next();
   const usedIds = new Set();
@@ -689,7 +685,6 @@ function flattenStatementList(stmts, nameGen, options, stats) {
     if (stmt.type === 'ReturnStatement') {
       branchBody.push(stmt);
     } else {
-      // Update state first; safe even if stmt contains an inner conditional `return`
       branchBody.push({
         type: 'AssignmentStatement',
         targets: [{ type: 'Identifier', name: stateVar }],
@@ -709,7 +704,6 @@ function flattenStatementList(stmts, nameGen, options, stats) {
     };
   });
 
-  // Add one harmless unreachable decoy state if opaque predicates are enabled
   if (options.opaquePredicates) {
     const decoyId = pickId();
     const dummyVar = nameGen.next();
@@ -775,30 +769,116 @@ function flattenStatementList(stmts, nameGen, options, stats) {
 }
 
 function applyControlFlowAndPredicates(ast, nameGen, options, stats) {
-  function visitFunctionBodies(stmts) {
-    for (const stmt of stmts) {
-      if (stmt.type === 'LocalFunctionStatement' || stmt.type === 'FunctionStatement') {
-        stmt.body = visitFunctionBodies(stmt.body);
+  function visitExpr(node) {
+    if (!node) return;
+    switch (node.type) {
+      case 'FunctionExpression':
+        node.body = visitBlock(node.body);
         if (options.controlFlowFlattening) {
-          stmt.body = flattenStatementList(stmt.body, nameGen, options, stats);
+          node.body = flattenStatementList(node.body, nameGen, options, stats);
         }
-      } else if (stmt.type === 'IfStatement') {
-        for (const br of stmt.branches) br.body = visitFunctionBodies(br.body);
-        if (stmt.alternate) stmt.alternate = visitFunctionBodies(stmt.alternate);
-      } else if (
-        stmt.type === 'WhileStatement' ||
-        stmt.type === 'RepeatStatement' ||
-        stmt.type === 'ForNumericStatement' ||
-        stmt.type === 'ForGenericStatement' ||
-        stmt.type === 'DoStatement'
-      ) {
-        stmt.body = visitFunctionBodies(stmt.body);
+        break;
+      case 'ParenExpression':
+        visitExpr(node.expression);
+        break;
+      case 'UnaryExpression':
+        visitExpr(node.argument);
+        break;
+      case 'BinaryExpression':
+        visitExpr(node.left);
+        visitExpr(node.right);
+        break;
+      case 'MemberExpression':
+        visitExpr(node.base);
+        break;
+      case 'IndexExpression':
+        visitExpr(node.base);
+        visitExpr(node.index);
+        break;
+      case 'CallExpression':
+        visitExpr(node.callee);
+        for (const a of node.args) visitExpr(a);
+        break;
+      case 'MethodCallExpression':
+        visitExpr(node.base);
+        for (const a of node.args) visitExpr(a);
+        break;
+      case 'TableConstructor':
+        for (const f of node.fields) {
+          if (f.type === 'TableComputedKey') visitExpr(f.key);
+          visitExpr(f.value);
+        }
+        break;
+      case 'IfExpression':
+        for (const br of node.branches) {
+          visitExpr(br.condition);
+          visitExpr(br.value);
+        }
+        visitExpr(node.alternate);
+        break;
+    }
+  }
+
+  function visitBlock(stmts) {
+    for (const stmt of stmts) {
+      switch (stmt.type) {
+        case 'LocalStatement':
+          for (const e of stmt.init) visitExpr(e);
+          break;
+        case 'LocalFunctionStatement':
+        case 'FunctionStatement':
+          if (stmt.target) visitExpr(stmt.target);
+          stmt.body = visitBlock(stmt.body);
+          if (options.controlFlowFlattening) {
+            stmt.body = flattenStatementList(stmt.body, nameGen, options, stats);
+          }
+          break;
+        case 'AssignmentStatement':
+          for (const t of stmt.targets) visitExpr(t);
+          for (const v of stmt.values) visitExpr(v);
+          break;
+        case 'CompoundAssignmentStatement':
+          visitExpr(stmt.target);
+          visitExpr(stmt.value);
+          break;
+        case 'CallStatement':
+          visitExpr(stmt.expression);
+          break;
+        case 'IfStatement':
+          for (const br of stmt.branches) {
+            visitExpr(br.condition);
+            br.body = visitBlock(br.body);
+          }
+          if (stmt.alternate) stmt.alternate = visitBlock(stmt.alternate);
+          break;
+        case 'WhileStatement':
+          visitExpr(stmt.condition);
+          stmt.body = visitBlock(stmt.body);
+          break;
+        case 'RepeatStatement':
+          stmt.body = visitBlock(stmt.body);
+          visitExpr(stmt.condition);
+          break;
+        case 'ForNumericStatement':
+          visitExpr(stmt.init);
+          visitExpr(stmt.limit);
+          if (stmt.step) visitExpr(stmt.step);
+          stmt.body = visitBlock(stmt.body);
+          break;
+        case 'ForGenericStatement':
+          for (const it of stmt.iterators) visitExpr(it);
+          stmt.body = visitBlock(stmt.body);
+          break;
+        case 'DoStatement':
+          stmt.body = visitBlock(stmt.body);
+          break;
+        case 'ReturnStatement':
+          for (const v of stmt.values) visitExpr(v);
+          break;
       }
-      walkExprsForFunctions(stmt);
     }
 
     if (options.opaquePredicates && stmts.length > 0 && !options.controlFlowFlattening) {
-      // Wrap non-local, non-return statements selectively in always-true opaque predicate
       return stmts.map((s) => {
         if (
           s.type === 'CallStatement' ||
@@ -819,33 +899,12 @@ function applyControlFlowAndPredicates(ast, nameGen, options, stats) {
     return stmts;
   }
 
-  function walkExprsForFunctions(node) {
-    if (!node || typeof node !== 'object') return;
-    if (node.type === 'FunctionExpression') {
-      node.body = visitFunctionBodies(node.body);
-      if (options.controlFlowFlattening) {
-        node.body = flattenStatementList(node.body, nameGen, options, stats);
-      }
-      return;
-    }
-    for (const key of Object.keys(node)) {
-      if (key === 'body' && node.type !== 'FunctionExpression') continue;
-      const val = node[key];
-      if (Array.isArray(val)) {
-        for (const item of val) walkExprsForFunctions(item);
-      } else if (val && typeof val === 'object') {
-        walkExprsForFunctions(val);
-      }
-    }
-  }
-
-  ast.body = visitFunctionBodies(ast.body);
+  ast.body = visitBlock(ast.body);
   if (options.controlFlowFlattening) {
     ast.body = flattenStatementList(ast.body, nameGen, options, stats);
   }
 }
 
-// ---------- Main Transform Orchestrator ----------
 export function transformAst(ast, options) {
   const nameGen = new NameGenerator();
   const runtime = {
@@ -866,15 +925,12 @@ export function transformAst(ast, options) {
     opaquePredicatesInjected: 0,
   };
 
-  // Pass 1: Interpolated strings -> tostring() .. concat
   runtime.usedTostring = desugarInterpolation(ast, runtime.tostringVar);
 
-  // Pass 2: Rename local variables safely
   if (options.renameLocals) {
     stats.renamedLocals = renameLocals(ast, nameGen);
   }
 
-  // Pass 3: Encode string literals
   if (options.encodeStrings) {
     const res = encodeStrings(ast, runtime.decoderFnName);
     stats.encodedStrings = res.encodedRefs;
@@ -882,14 +938,12 @@ export function transformAst(ast, options) {
     if (res.used) runtime.stringConfig = res.config;
   }
 
-  // Pass 4: Control Flow Flattening & Opaque Predicates (run BEFORE number encoding so state IDs also get encoded!)
   if (options.controlFlowFlattening || options.opaquePredicates) {
     applyControlFlowAndPredicates(ast, nameGen, options, stats);
   }
 
-  // Pass 5: Encode safe integer literals
   if (options.encodeNumbers) {
-    const res = encodeNumbers(ast, runtime.bxorVar, runtime.decoderFnName);
+    const res = encodeNumbers(ast, runtime.bxorVar);
     stats.encodedNumbers = res.encodedNumbers;
     runtime.usedBxor = res.usedBxor;
   }
