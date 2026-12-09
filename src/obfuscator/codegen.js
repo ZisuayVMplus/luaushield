@@ -41,64 +41,127 @@ function buildRuntimeHeader(runtime, nameGen, minify) {
   if (runtime.usedBxor) {
     lines.push(`local ${runtime.bxorVar}=bit32.bxor`);
   }
+  if (runtime.usedMethodHelper) {
+    lines.push(`local function ${runtime.methodHelperVar}(_o,_k,...)return _o[_k](_o,...)end`);
+  }
 
-  if (runtime.stringConfig) {
-    const { alphabet, key, mult, salt, pool } = runtime.stringConfig;
-    const vAlpha = nameGen.next();
-    const vLookup = nameGen.next();
-    const vKey = nameGen.next();
-    const vPool = nameGen.next();
-    const vCache = nameGen.next();
+  if (runtime.constantConfig) {
+    const {
+      alphabet,
+      key,
+      mult,
+      salt,
+      blob,
+      idxKey,
+      integrityHash,
+      hashMask,
+    } = runtime.constantConfig;
+
     const vByte = nameGen.next();
     const vChar = nameGen.next();
     const vConcat = nameGen.next();
+    const vTonum = nameGen.next();
     const vBxor = nameGen.next();
     const vBor = nameGen.next();
     const vBand = nameGen.next();
     const vLsh = nameGen.next();
     const vRsh = nameGen.next();
+    const vAlpha = nameGen.next();
+    const vKey = nameGen.next();
+    const vBlob = nameGen.next();
+    const vLut = nameGen.next();
+    const vConsts = nameGen.next();
+    const vTm = nameGen.next();
 
-    const poolEntries = pool.map(escapeAsciiString).join(',');
     const keyEntries = key.join(',');
+    const maskedHash = (integrityHash ^ hashMask) >>> 0;
+    const bodyParts = [];
 
-    // Isolated inside an IIFE so the entire decoder consumes only 1 local register in user scope
-    const decoderBody = [
-      `local ${vByte},${vChar},${vConcat}=string.byte,string.char,table.concat`,
+    if (runtime.antiTamper) {
+      bodyParts.push('local _t1=function()end');
+    }
+
+    bodyParts.push(
+      `local ${vByte},${vChar},${vConcat},${vTonum}=string.byte,string.char,table.concat,tonumber`,
       `local ${vBxor},${vBor},${vBand},${vLsh},${vRsh}=bit32.bxor,bit32.bor,bit32.band,bit32.lshift,bit32.rshift`,
       `local ${vAlpha}=${escapeAsciiString(alphabet)}`,
-      `local ${vLookup}={}`,
-      `for _i=1,64 do ${vLookup}[${vByte}(${vAlpha},_i)]=_i-1 end`,
       `local ${vKey}={${keyEntries}}`,
-      `local ${vPool}={${poolEntries}}`,
-      `local ${vCache}={}`,
-      `return function(_idx)` +
-        ` local _c=${vCache}[_idx];if _c~=nil then return _c end;` +
-        ` local _s=${vPool}[_idx];local _n=#_s;if _n==0 then ${vCache}[_idx]="";return "" end;` +
-        ` local _o={};local _p=0;local _i=1;` +
-        ` while _i<=_n do` +
-        ` local _a=${vLookup}[${vByte}(_s,_i)];local _b=${vLookup}[${vByte}(_s,_i+1)];` +
+      `local ${vBlob}=${escapeAsciiString(blob)}`,
+      `local ${vTm}=0`
+    );
+
+    // 3-layer Anti-Tamper coupled directly into the keystream:
+    // (1) 32-bit rolling payload integrity checksum over alphabet + key + blob
+    // (2) Anti-beautify line anchor check via debug.info
+    // (3) Anti-Lua-hook check on core crypto primitives (never touches print/warn/game)
+    if (runtime.antiTamper) {
+      bodyParts.push(
+        `local _h=2166136261`,
+        `for _i=1,#${vAlpha} do _h=(${vBxor}(_h,${vByte}(${vAlpha},_i))*33+17)%4294967296 end`,
+        `for _i=1,#${vKey} do _h=(${vBxor}(_h,${vKey}[_i])*33+17)%4294967296 end`,
+        `for _i=1,#${vBlob} do _h=(${vBxor}(_h,${vByte}(${vBlob},_i))*33+17)%4294967296 end`,
+        `${vTm}=${vBor}(${vTm},${vBxor}(_h,${vBxor}(${maskedHash},${hashMask})))`,
+        `local _t2=function()end`,
+        `if type(debug)=="table" and type(debug.info)=="function" then` +
+          ` local _l1=debug.info(_t1,"l");local _l2=debug.info(_t2,"l");` +
+          ` if type(_l1)=="number" and type(_l2)=="number" and _l1~=_l2 then ${vTm}=${vBor}(${vTm},(_l1>_l2 and (_l1-_l2) or (_l2-_l1))) end;` +
+          ` local _fs={${vBxor},${vBor},${vBand},${vLsh},${vRsh},${vByte},${vChar},${vConcat},${vTonum}};` +
+          ` for _i=1,#_fs do local _s,_l=debug.info(_fs[_i],"sl");if (_s~="[C]" and _s~="=[C]") or _l~=-1 then ${vTm}=${vBor}(${vTm},1337) end end` +
+          ` end`,
+        `if ${vTm}~=0 then local _q=0;while _q<5 do _q+=1 end;error("",0) end`
+      );
+    }
+
+    // Shuffled Base64 decode -> Ciphertext-Autokey Rolling XOR (poisoned by vTm) -> Varint Constant Unpacker
+    bodyParts.push(
+      `local ${vLut}={}`,
+      `for _i=1,64 do ${vLut}[${vByte}(${vAlpha},_i)]=_i-1 end`,
+      `local _n=#${vBlob};local _o={};local _p=0;local _i=1`,
+      `while _i<=_n do` +
+        ` local _a=${vLut}[${vByte}(${vBlob},_i)];local _b=${vLut}[${vByte}(${vBlob},_i+1)];` +
         ` _p+=1;_o[_p]=${vBor}(${vLsh}(_a,2),${vRsh}(_b,4));` +
         ` if _i+2<=_n then` +
-        ` local _d=${vLookup}[${vByte}(_s,_i+2)];` +
+        ` local _d=${vLut}[${vByte}(${vBlob},_i+2)];` +
         ` _p+=1;_o[_p]=${vBand}(${vBor}(${vLsh}(_b,4),${vRsh}(_d,2)),255);` +
         ` if _i+3<=_n then` +
-        ` local _e=${vLookup}[${vByte}(_s,_i+3)];` +
+        ` local _e=${vLut}[${vByte}(${vBlob},_i+3)];` +
         ` _p+=1;_o[_p]=${vBand}(${vBor}(${vLsh}(_d,6),_e),255)` +
         ` end` +
         ` end;` +
         ` _i+=4` +
-        ` end;` +
-        ` local _kl=#${vKey};` +
-        ` for _j=1,_p do` +
-        ` local _j0=_j-1;` +
-        ` local _m=(${vKey}[(_j0%_kl)+1]+((_j0*${mult}+${salt})%256))%256;` +
-        ` _o[_j]=${vChar}(${vBxor}(_o[_j],_m))` +
-        ` end;` +
-        ` local _r=${vConcat}(_o);${vCache}[_idx]=_r;return _r` +
         ` end`,
-    ].join(';');
+      `local _kl=#${vKey};local _st=${salt};local _t8=${vTm}%256`,
+      `for _j=1,_p do` +
+        ` local _j0=_j-1;local _c=_o[_j];` +
+        ` local _m=(${vKey}[(_j0%_kl)+1]+_st+((_j0*${mult})%256)+_t8)%256;` +
+        ` _o[_j]=${vBxor}(_c,_m);_st=(_st*13+_c+7)%256` +
+        ` end`,
+      `local _pos=1`,
+      `local function _rv() local _v,_sh=0,0;while true do local _b=_o[_pos];_pos+=1;_v=${vBor}(_v,${vLsh}(${vBand}(_b,127),_sh));if _b<128 then return _v end;_sh+=7 end end`,
+      `local _cnt=_rv();local ${vConsts}={}`,
+      `for _ci=1,_cnt do` +
+        ` local _tg=_o[_pos];_pos+=1;` +
+        ` if _tg==1 then` +
+        ` local _ln=_rv();` +
+        ` if _ln==0 then ${vConsts}[_ci]="" else local _t={};for _k=1,_ln do _t[_k]=${vChar}(_o[_pos]);_pos+=1 end;${vConsts}[_ci]=${vConcat}(_t) end` +
+        ` elseif _tg==2 then` +
+        ` local _ln=_rv();local _t={};for _k=1,_ln do _t[_k]=${vChar}(_o[_pos]);_pos+=1 end;${vConsts}[_ci]=${vTonum}(${vConcat}(_t))` +
+        ` elseif _tg==3 then` +
+        ` ${vConsts}[_ci]=(_o[_pos]==1);_pos+=1` +
+        ` end` +
+        ` end`,
+      `_o=nil;${vBlob}=nil`,
+      `return function(_x)return ${vConsts}[${vBxor}(_x,${idxKey})]end`
+    );
 
-    lines.push(`local ${runtime.decoderFnName}=(function() ${decoderBody} end)()`);
+    lines.push(`local ${runtime.decoderFnName}=(function() ${bodyParts.join(';')} end)()`);
+  } else if (runtime.antiTamper) {
+    // Standalone anti-tamper guard when script contains zero constants
+    const guardBody = [
+      'local _t1=function()end;local _t2=function()end',
+      'if type(debug)=="table" and type(debug.info)=="function" then local _l1=debug.info(_t1,"l");local _l2=debug.info(_t2,"l");if type(_l1)=="number" and type(_l2)=="number" and _l1~=_l2 then error("",0) end end',
+    ].join(';');
+    lines.push(`(function() ${guardBody} end)()`);
   }
 
   return lines.length > 0 ? lines.join(nl) + nl : '';
@@ -149,7 +212,6 @@ export function generateLuau(ast, runtime, nameGen, options = {}) {
         if (needsSpace) {
           opStr = ` ${node.operator} `;
         } else if (node.operator === '-' && rightStr.startsWith('-')) {
-          // Never emit `--` (which Luau parses as a comment)
           opStr = `${sep}- `;
         } else {
           opStr = `${sep}${node.operator}${sep}`;
@@ -334,7 +396,7 @@ export function generateLuau(ast, runtime, nameGen, options = {}) {
 
   const runtimeCode = buildRuntimeHeader(runtime, nameGen, minify);
   const bodyCode = emitBlock(ast.body, 1);
-  const banner = '--[[ Obfuscated with LuauShield ]]\n';
+  const banner = '--[[ Obfuscated with LuauShield AST Obfuscator ]]\n';
 
   if (minify) {
     return `${banner}return(function(...)${runtimeCode}${bodyCode} end)(...)`;
