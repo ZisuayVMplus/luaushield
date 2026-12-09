@@ -21,7 +21,7 @@ function escapeLuauBytes(bytes) {
     else if (b === 13) out += '\\r';
     else if (b === 9) out += '\\t';
     else if (b >= 32 && b <= 126) out += String.fromCharCode(b);
-    else out += `\\${b}`;
+    else out += `\\${String(b).padStart(3, '0')}`;
   }
   out += '"';
   return out;
@@ -61,7 +61,8 @@ function buildRuntimeHeader(runtime, nameGen, minify) {
     const poolEntries = pool.map(escapeAsciiString).join(',');
     const keyEntries = key.join(',');
 
-    lines.push(
+    // Isolated inside an IIFE so the entire decoder consumes only 1 local register in user scope
+    const decoderBody = [
       `local ${vByte},${vChar},${vConcat}=string.byte,string.char,table.concat`,
       `local ${vBxor},${vBor},${vBand},${vLsh},${vRsh}=bit32.bxor,bit32.bor,bit32.band,bit32.lshift,bit32.rshift`,
       `local ${vAlpha}=${escapeAsciiString(alphabet)}`,
@@ -70,7 +71,7 @@ function buildRuntimeHeader(runtime, nameGen, minify) {
       `local ${vKey}={${keyEntries}}`,
       `local ${vPool}={${poolEntries}}`,
       `local ${vCache}={}`,
-      `local function ${runtime.decoderFnName}(_idx)` +
+      `return function(_idx)` +
         ` local _c=${vCache}[_idx];if _c~=nil then return _c end;` +
         ` local _s=${vPool}[_idx];local _n=#_s;if _n==0 then ${vCache}[_idx]="";return "" end;` +
         ` local _o={};local _p=0;local _i=1;` +
@@ -82,7 +83,7 @@ function buildRuntimeHeader(runtime, nameGen, minify) {
         ` _p+=1;_o[_p]=${vBand}(${vBor}(${vLsh}(_b,4),${vRsh}(_d,2)),255);` +
         ` if _i+3<=_n then` +
         ` local _e=${vLookup}[${vByte}(_s,_i+3)];` +
-        ` _p+=1;_o[_p]=${vBand}(${vBor}(${vLsh}(_d,2),_e),255)` +
+        ` _p+=1;_o[_p]=${vBand}(${vBor}(${vLsh}(_d,6),_e),255)` +
         ` end` +
         ` end;` +
         ` _i+=4` +
@@ -94,8 +95,10 @@ function buildRuntimeHeader(runtime, nameGen, minify) {
         ` _o[_j]=${vChar}(${vBxor}(_o[_j],_m))` +
         ` end;` +
         ` local _r=${vConcat}(_o);${vCache}[_idx]=_r;return _r` +
-        ` end`
-    );
+        ` end`,
+    ].join(';');
+
+    lines.push(`local ${runtime.decoderFnName}=(function() ${decoderBody} end)()`);
   }
 
   return lines.length > 0 ? lines.join(nl) + nl : '';
@@ -127,7 +130,6 @@ export function generateLuau(ast, runtime, nameGen, options = {}) {
         if (node.operator === 'not') {
           res = `not ${arg}`;
         } else if (node.operator === '-' && arg.startsWith('-')) {
-          // Avoid emitting `--` which Lua lexes as a comment!
           res = `- (${arg})`;
         } else {
           res = `${node.operator}${arg}`;
@@ -143,7 +145,15 @@ export function generateLuau(ast, runtime, nameGen, options = {}) {
           node.operator === 'and' ||
           node.operator === 'or' ||
           node.operator === '..';
-        const opStr = needsSpace ? ` ${node.operator} ` : `${sep}${node.operator}${sep}`;
+        let opStr;
+        if (needsSpace) {
+          opStr = ` ${node.operator} `;
+        } else if (node.operator === '-' && rightStr.startsWith('-')) {
+          // Never emit `--` (which Luau parses as a comment)
+          opStr = `${sep}- `;
+        } else {
+          opStr = `${sep}${node.operator}${sep}`;
+        }
         const res = `${leftStr}${opStr}${rightStr}`;
         const needParens =
           prec < parentPrec ||
@@ -310,7 +320,6 @@ export function generateLuau(ast, runtime, nameGen, options = {}) {
     if (minify) {
       return rendered.join(';');
     }
-    // Insert ';' before statements starting with '(' to eliminate Lua ambiguous call syntax
     let out = rendered[0];
     for (let i = 1; i < rendered.length; i++) {
       const trimmed = rendered[i].trimStart();
@@ -325,7 +334,7 @@ export function generateLuau(ast, runtime, nameGen, options = {}) {
 
   const runtimeCode = buildRuntimeHeader(runtime, nameGen, minify);
   const bodyCode = emitBlock(ast.body, 1);
-  const banner = '--[[ Obfuscated with LuauShield AST Obfuscator ]]\n';
+  const banner = '--[[ Obfuscated with LuauShield ]]\n';
 
   if (minify) {
     return `${banner}return(function(...)${runtimeCode}${bodyCode} end)(...)`;
