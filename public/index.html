@@ -1,0 +1,90 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>LuauShield — Roblox Luau Obfuscator</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-icon">L</div>
+        <div>
+          <h1>LuauShield</h1>
+          <p class="subtitle">AST-based Roblox Luau Obfuscator</p>
+        </div>
+      </div>
+
+      <div class="top-actions">
+        <select id="exampleSelect" class="select-input" aria-label="Load sample script">
+          <option value="">Load Roblox Sample...</option>
+          <option value="remote">1. RemoteEvent + Types + :: Cast</option>
+          <option value="inventory">2. Inventory Loop + Compound Ops</option>
+          <option value="interp">3. String Interpolation + Module OOP</option>
+        </select>
+
+        <label class="btn btn-secondary" for="fileInput">
+          Upload File (.lua / .luau)
+        </label>
+        <input id="fileInput" type="file" accept=".lua,.luau,.txt" hidden />
+
+        <button id="obfBtn" class="btn btn-primary" type="button">
+          <span class="btn-label">Obf</span>
+        </button>
+
+        <button id="downloadBtn" class="btn btn-success" type="button" disabled>
+          Download
+        </button>
+
+        <button id="copyBtn" class="btn btn-secondary" type="button" disabled>
+          Copy
+        </button>
+      </div>
+    </header>
+
+    <section class="options-bar" aria-label="Obfuscation options">
+      <label class="toggle"><input type="checkbox" id="optRename" checked /> Rename Locals</label>
+      <label class="toggle"><input type="checkbox" id="optStrings" checked /> Encode Strings</label>
+      <label class="toggle"><input type="checkbox" id="optNumbers" checked /> Encode Numbers</label>
+      <label class="toggle"><input type="checkbox" id="optCff" checked /> Control Flow Flattening</label>
+      <label class="toggle"><input type="checkbox" id="optOpaque" checked /> Opaque Predicates</label>
+      <label class="toggle"><input type="checkbox" id="optMinify" checked /> Minify Output</label>
+    </section>
+
+    <div id="alertBox" class="alert hidden" role="alert"></div>
+
+    <main class="workspace">
+      <section class="pane" id="dropZone">
+        <div class="pane-header">
+          <span class="pane-title">Input Luau Source</span>
+          <span id="fileBadge" class="badge">Drag &amp; drop .lua/.luau or paste below</span>
+        </div>
+        <textarea
+          id="inputCode"
+          class="code-editor"
+          spellcheck="false"
+          placeholder="-- Paste your Roblox Luau script here or drop a .luau file..."
+        ></textarea>
+      </section>
+
+      <section class="pane">
+        <div class="pane-header">
+          <span class="pane-title">Obfuscated Output</span>
+          <span id="statsBadge" class="badge">Ready</span>
+        </div>
+        <textarea
+          id="outputCode"
+          class="code-editor"
+          spellcheck="false"
+          readonly
+          placeholder="-- Obfuscated Luau output will appear here..."
+        ></textarea>
+      </section>
+    </main>
+  </div>
+
+  <script src="/app.js" type="module"></script>
+</body>
+</html>
