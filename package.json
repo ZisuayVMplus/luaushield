@@ -1,0 +1,18 @@
+{
+  "name": "luaushield",
+  "version": "1.0.0",
+  "description": "AST-based Roblox Luau Obfuscator Web Application",
+  "type": "module",
+  "main": "server.js",
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "scripts": {
+    "start": "node server.js",
+    "dev": "node --watch server.js",
+    "test": "node --test tests/obfuscator.test.js"
+  },
+  "dependencies": {
+    "express": "^4.21.2"
+  }
+}
