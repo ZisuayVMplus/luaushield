@@ -27,6 +27,17 @@ const RESERVED_NAMES = new Set([
   'gethui', 'getcallingscript', 'getnamecallmethod', 'setnamecallmethod',
 ]);
 
+// Keep Luau FASTCALL / hot builtin libraries fast (do not turn math.clamp into math[_C[i]])
+const FASTCALL_BASES = new Set([
+  'math', 'bit32', 'string', 'table', 'task', 'utf8', 'coroutine', 'os', 'debug', 'buffer',
+  'Vector2', 'Vector3', 'CFrame', 'Color3', 'UDim', 'UDim2', 'Instance', 'Enum', 'Drawing',
+]);
+
+// Callback methods that run hot per-frame or per-input (skip CFF inside their direct callbacks)
+const HOT_CALLBACK_METHODS = new Set([
+  'Connect', 'Once', 'BindToRenderStep', 'ConnectParallel',
+]);
+
 const BASE64_STANDARD = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
 const utf8Encoder = new TextEncoder();
 
@@ -137,7 +148,9 @@ function transformBlock(stmts, visitor) {
         stmt.body = transformBlock(stmt.body, visitor);
         break;
       case 'FunctionStatement':
-        stmt.target = transformExpr(stmt.target, visitor);
+        if (!visitor.skipFunctionTarget) {
+          stmt.target = transformExpr(stmt.target, visitor);
+        }
         stmt.body = transformBlock(stmt.body, visitor);
         break;
       case 'AssignmentStatement':
@@ -233,31 +246,26 @@ function desugarInterpolation(ast, tostringVar) {
   return usedTostring;
 }
 
-// ---------- Pass 2: Hide .Property, :Method(), and Table Keys ----------
-function desugarMembersAndMethods(ast, methodHelperVar) {
-  let usedMethodHelper = false;
+// ---------- Pass 2: Safe Property & Table Key Hiding (Preserves Native :Method() & FASTCALL) ----------
+function desugarMembersSafely(ast) {
   let hiddenMembers = 0;
 
-  // Step 2A: Rewrite `function A.B(...)` and `function A:B(...)` to assignments
-  // so the property name becomes a normal MemberExpression that can be hidden
+  // Step 2A: Convert non-method `function A.B(...)` -> `A.B = function(...)`
+  // Keep `function A:B(...)` native so `self` and Luau NAMECALL remain 100% compatible & fast
   ast.body = transformBlock(ast.body, {
     stmt(stmt) {
-      if (stmt.type === 'FunctionStatement' && stmt.target.type === 'MemberExpression') {
-        const params = stmt.isMethod
-          ? [{ type: 'Identifier', name: 'self' }, ...stmt.params]
-          : stmt.params;
-        const cleanTarget = {
-          type: 'MemberExpression',
-          base: stmt.target.base,
-          property: stmt.target.property,
-        };
+      if (
+        stmt.type === 'FunctionStatement' &&
+        !stmt.isMethod &&
+        stmt.target.type === 'MemberExpression'
+      ) {
         return {
           type: 'AssignmentStatement',
-          targets: [cleanTarget],
+          targets: [stmt.target],
           values: [
             {
               type: 'FunctionExpression',
-              params,
+              params: stmt.params,
               isVararg: stmt.isVararg,
               body: stmt.body,
             },
@@ -269,10 +277,23 @@ function desugarMembersAndMethods(ast, methodHelperVar) {
     },
   });
 
-  // Step 2B: Convert .Property -> ["Property"], { k = v } -> { ["k"] = v }, obj:Method(...) -> _M(obj, "Method", ...)
+  // Step 2B: Convert non-FASTCALL `.Property` -> `["Property"]` and `{ k = v }` -> `{ ["k"] = v }`
+  // Do NOT rewrite `:Method()` (preserves Roblox __namecall, Drawing/Delta APIs, and 60 FPS RenderStepped)
   ast.body = transformBlock(ast.body, {
+    skipFunctionTarget: true,
     expr(node) {
-      if (node.type === 'MemberExpression') {
+      if (node.type === 'MemberExpression' && !node.isMethod) {
+        if (node.base.type === 'Identifier' && FASTCALL_BASES.has(node.base.name)) {
+          return node;
+        }
+        // Keep Enum.X.Y chains intact
+        if (
+          node.base.type === 'MemberExpression' &&
+          node.base.base.type === 'Identifier' &&
+          node.base.base.name === 'Enum'
+        ) {
+          return node;
+        }
         hiddenMembers++;
         return {
           type: 'IndexExpression',
@@ -280,19 +301,7 @@ function desugarMembersAndMethods(ast, methodHelperVar) {
           index: { type: 'StringLiteral', bytes: toUtf8Bytes(node.property) },
         };
       }
-      if (node.type === 'MethodCallExpression') {
-        usedMethodHelper = true;
-        hiddenMembers++;
-        return {
-          type: 'CallExpression',
-          callee: { type: 'Identifier', name: methodHelperVar },
-          args: [
-            node.base,
-            { type: 'StringLiteral', bytes: toUtf8Bytes(node.method) },
-            ...node.args,
-          ],
-        };
-      }
+
       if (node.type === 'TableConstructor') {
         for (let i = 0; i < node.fields.length; i++) {
           const f = node.fields[i];
@@ -310,7 +319,7 @@ function desugarMembersAndMethods(ast, methodHelperVar) {
     },
   });
 
-  return { usedMethodHelper, hiddenMembers };
+  return { hiddenMembers };
 }
 
 // ---------- Pass 3: Lexical Scope Analysis & Safe Local Renaming ----------
@@ -490,7 +499,7 @@ function renameLocals(ast, nameGen) {
   return renamedCount;
 }
 
-// ---------- Pass 4: Unified Encrypted Constant Pool + Integrity Hash ----------
+// ---------- Pass 4: Unified Encrypted Constant Pool (O(1) Direct Table Access) ----------
 function writeVarint(bytes, value) {
   let v = value >>> 0;
   while (v >= 0x80) {
@@ -533,9 +542,8 @@ export function encodeStreamWithAutokeyCipher(streamBytes, alphabet, key, mult, 
   return out;
 }
 
-// Exact uint32 rolling integrity hash — matches Luau runtime bit-for-bit
 export function computeIntegrityHash(alphabet, key, blob) {
-  let h = 2166136261; // 0x811c9dc5
+  let h = 2166136261;
   for (let i = 0; i < alphabet.length; i++) {
     h = ((((h ^ alphabet.charCodeAt(i)) >>> 0) * 33) + 17) % 4294967296;
   }
@@ -565,13 +573,13 @@ export function buildPackedConstantStream(entries) {
   return stream;
 }
 
-function packConstants(ast, decoderFnName, options) {
+function packConstants(ast, constTableVar, options) {
   const includeStrings = Boolean(options.encodeStrings || options.hideConstants);
   const includeNumbersAndBools = Boolean(options.hideConstants);
 
   const rawEntries = [];
   const dedup = new Map();
-  const placeholderNodes = []; // { callNode, rawIdx }
+  const placeholderNodes = []; // { indexNode, rawIdx }
   let encodedStrings = 0;
   let hiddenConstants = 0;
 
@@ -585,6 +593,16 @@ function packConstants(ast, decoderFnName, options) {
     return idx;
   }
 
+  function makeLookupNode(rawIdx) {
+    const indexNode = {
+      type: 'IndexExpression',
+      base: { type: 'Identifier', name: constTableVar },
+      index: { type: 'NumberLiteral', value: 0, raw: '0', noEncode: true },
+    };
+    placeholderNodes.push({ indexNode, rawIdx });
+    return indexNode;
+  }
+
   ast.body = transformBlock(ast.body, {
     expr(node) {
       if (node.type === 'StringLiteral' && includeStrings) {
@@ -592,13 +610,7 @@ function packConstants(ast, decoderFnName, options) {
         const rawIdx = intern(sig, { kind: 1, bytes: node.bytes });
         encodedStrings++;
         hiddenConstants++;
-        const callNode = {
-          type: 'CallExpression',
-          callee: { type: 'Identifier', name: decoderFnName },
-          args: [{ type: 'NumberLiteral', value: 0, raw: '0' }],
-        };
-        placeholderNodes.push({ callNode, rawIdx });
-        return callNode;
+        return makeLookupNode(rawIdx);
       }
 
       if (node.type === 'NumberLiteral' && includeNumbersAndBools && Number.isFinite(node.value)) {
@@ -606,26 +618,14 @@ function packConstants(ast, decoderFnName, options) {
         const sig = `N:${numStr}`;
         const rawIdx = intern(sig, { kind: 2, bytes: toUtf8Bytes(numStr) });
         hiddenConstants++;
-        const callNode = {
-          type: 'CallExpression',
-          callee: { type: 'Identifier', name: decoderFnName },
-          args: [{ type: 'NumberLiteral', value: 0, raw: '0' }],
-        };
-        placeholderNodes.push({ callNode, rawIdx });
-        return callNode;
+        return makeLookupNode(rawIdx);
       }
 
       if (node.type === 'BooleanLiteral' && includeNumbersAndBools) {
         const sig = `B:${node.value ? 1 : 0}`;
         const rawIdx = intern(sig, { kind: 3, value: node.value });
         hiddenConstants++;
-        const callNode = {
-          type: 'CallExpression',
-          callee: { type: 'Identifier', name: decoderFnName },
-          args: [{ type: 'NumberLiteral', value: 0, raw: '0' }],
-        };
-        placeholderNodes.push({ callNode, rawIdx });
-        return callNode;
+        return makeLookupNode(rawIdx);
       }
 
       return node;
@@ -636,21 +636,24 @@ function packConstants(ast, decoderFnName, options) {
     return { used: false, encodedStrings: 0, hiddenConstants: 0, uniqueConstants: 0, config: null };
   }
 
-  // Randomly shuffle constant pool order & XOR-mask every lookup index
+  // Randomly shuffle constant pool order so indices reveal nothing about original order
   const order = shuffleArray(rawEntries.map((_, i) => i));
   const rawToFinal = new Array(rawEntries.length);
   const shuffledEntries = new Array(rawEntries.length);
   for (let finalPos = 0; finalPos < order.length; finalPos++) {
     const rawIdx = order[finalPos];
     shuffledEntries[finalPos] = rawEntries[rawIdx];
-    rawToFinal[rawIdx] = finalPos + 1; // 1-based Luau array index
+    rawToFinal[rawIdx] = finalPos + 1;
   }
 
-  const idxKey = randomInt(0x1000, 0xefff);
   for (const item of placeholderNodes) {
     const finalIdx = rawToFinal[item.rawIdx];
-    const masked = (finalIdx ^ idxKey) >>> 0;
-    item.callNode.args[0] = { type: 'NumberLiteral', value: masked, raw: String(masked) };
+    item.indexNode.index = {
+      type: 'NumberLiteral',
+      value: finalIdx,
+      raw: String(finalIdx),
+      noEncode: true, // Keep _C[idx] O(1) with zero function calls in RenderStepped!
+    };
   }
 
   const alphabet = shuffleArray(BASE64_STANDARD.split('')).join('');
@@ -675,21 +678,20 @@ function packConstants(ast, decoderFnName, options) {
       mult,
       salt,
       blob,
-      idxKey,
       integrityHash,
       hashMask,
     },
   };
 }
 
-// ---------- Pass 5: Safe Number Encoding ----------
+// ---------- Pass 5: Safe Number Encoding (Skips Hot Pool Indices & CFF State IDs) ----------
 function encodeNumbers(ast, bxorVar) {
   let encodedNumbers = 0;
   let usedBxor = false;
 
   ast.body = transformBlock(ast.body, {
     expr(node) {
-      if (node.type !== 'NumberLiteral') return node;
+      if (node.type !== 'NumberLiteral' || node.noEncode) return node;
       const n = node.value;
       if (!Number.isInteger(n) || n < 0 || n > 1_000_000) return node;
 
@@ -703,8 +705,8 @@ function encodeNumbers(ast, bxorVar) {
           type: 'CallExpression',
           callee: { type: 'Identifier', name: bxorVar },
           args: [
-            { type: 'NumberLiteral', value: (n ^ k) >>> 0, raw: String((n ^ k) >>> 0) },
-            { type: 'NumberLiteral', value: k, raw: String(k) },
+            { type: 'NumberLiteral', value: (n ^ k) >>> 0, raw: String((n ^ k) >>> 0), noEncode: true },
+            { type: 'NumberLiteral', value: k, raw: String(k), noEncode: true },
           ],
         };
       }
@@ -723,11 +725,11 @@ function encodeNumbers(ast, bxorVar) {
               expression: {
                 type: 'BinaryExpression',
                 operator: '+',
-                left: { type: 'NumberLiteral', value: a, raw: String(a) },
-                right: { type: 'NumberLiteral', value: b, raw: String(b) },
+                left: { type: 'NumberLiteral', value: a, raw: String(a), noEncode: true },
+                right: { type: 'NumberLiteral', value: b, raw: String(b), noEncode: true },
               },
             },
-            right: { type: 'NumberLiteral', value: c, raw: String(c) },
+            right: { type: 'NumberLiteral', value: c, raw: String(c), noEncode: true },
           },
         };
       }
@@ -745,11 +747,11 @@ function encodeNumbers(ast, bxorVar) {
             expression: {
               type: 'BinaryExpression',
               operator: '*',
-              left: { type: 'NumberLiteral', value: q, raw: String(q) },
-              right: { type: 'NumberLiteral', value: m, raw: String(m) },
+              left: { type: 'NumberLiteral', value: q, raw: String(q), noEncode: true },
+              right: { type: 'NumberLiteral', value: m, raw: String(m), noEncode: true },
             },
           },
-          right: { type: 'NumberLiteral', value: r, raw: String(r) },
+          right: { type: 'NumberLiteral', value: r, raw: String(r), noEncode: true },
         },
       };
     },
@@ -758,7 +760,7 @@ function encodeNumbers(ast, bxorVar) {
   return { encodedNumbers, usedBxor };
 }
 
-// ---------- Pass 6: Safe Control Flow Flattening & Opaque Predicates ----------
+// ---------- Pass 6: Safe & Freeze-Proof Control Flow Flattening ----------
 function makeOpaqueTrue() {
   const a = randomInt(3, 47);
   const b = randomInt(1, 29);
@@ -771,12 +773,12 @@ function makeOpaqueTrue() {
       left: {
         type: 'BinaryExpression',
         operator: '*',
-        left: { type: 'NumberLiteral', value: a, raw: String(a) },
-        right: { type: 'NumberLiteral', value: a, raw: String(a) },
+        left: { type: 'NumberLiteral', value: a, raw: String(a), noEncode: true },
+        right: { type: 'NumberLiteral', value: a, raw: String(a), noEncode: true },
       },
-      right: { type: 'NumberLiteral', value: b, raw: String(b) },
+      right: { type: 'NumberLiteral', value: b, raw: String(b), noEncode: true },
     },
-    right: { type: 'NumberLiteral', value: 0, raw: '0' },
+    right: { type: 'NumberLiteral', value: 0, raw: '0', noEncode: true },
   };
 }
 
@@ -791,12 +793,12 @@ function makeOpaqueFalse() {
       left: {
         type: 'BinaryExpression',
         operator: '*',
-        left: { type: 'NumberLiteral', value: a, raw: String(a) },
-        right: { type: 'NumberLiteral', value: 2, raw: '2' },
+        left: { type: 'NumberLiteral', value: a, raw: String(a), noEncode: true },
+        right: { type: 'NumberLiteral', value: 2, raw: '2', noEncode: true },
       },
-      right: { type: 'NumberLiteral', value: 2, raw: '2' },
+      right: { type: 'NumberLiteral', value: 2, raw: '2', noEncode: true },
     },
-    right: { type: 'NumberLiteral', value: 1, raw: '1' },
+    right: { type: 'NumberLiteral', value: 1, raw: '1', noEncode: true },
   };
 }
 
@@ -832,7 +834,8 @@ function canSafelyHoistLocals(stmts, localsAreUnique) {
 }
 
 function flattenStatementList(stmts, nameGen, options, stats) {
-  if (stmts.length < 3) return stmts;
+  // Cap block size to avoid O(n^2) elseif ladders & Luau 200-local register exhaustion on huge hubs
+  if (stmts.length < 3 || stmts.length > 24) return stmts;
   if (hasDirectBreakOrContinue(stmts)) return stmts;
   if (!canSafelyHoistLocals(stmts, options.renameLocals)) return stmts;
 
@@ -870,7 +873,7 @@ function flattenStatementList(stmts, nameGen, options, stats) {
     }
   }
 
-  if (hoisted.length > 80 || normalized.length < 2) return stmts;
+  if (hoisted.length > 40 || normalized.length < 2) return stmts;
 
   const stateVar = nameGen.next();
   const usedIds = new Set();
@@ -897,7 +900,7 @@ function flattenStatementList(stmts, nameGen, options, stats) {
       branchBody.push({
         type: 'AssignmentStatement',
         targets: [{ type: 'Identifier', name: stateVar }],
-        values: [{ type: 'NumberLiteral', value: nextId, raw: String(nextId) }],
+        values: [{ type: 'NumberLiteral', value: nextId, raw: String(nextId), noEncode: true }],
       });
       branchBody.push(stmt);
     }
@@ -907,7 +910,7 @@ function flattenStatementList(stmts, nameGen, options, stats) {
         type: 'BinaryExpression',
         operator: '==',
         left: { type: 'Identifier', name: stateVar },
-        right: { type: 'NumberLiteral', value: stateIds[i], raw: String(stateIds[i]) },
+        right: { type: 'NumberLiteral', value: stateIds[i], raw: String(stateIds[i]), noEncode: true },
       },
       body: branchBody,
     };
@@ -924,7 +927,7 @@ function flattenStatementList(stmts, nameGen, options, stats) {
           type: 'BinaryExpression',
           operator: '==',
           left: { type: 'Identifier', name: stateVar },
-          right: { type: 'NumberLiteral', value: decoyId, raw: String(decoyId) },
+          right: { type: 'NumberLiteral', value: decoyId, raw: String(decoyId), noEncode: true },
         },
         right: makeOpaqueFalse(),
       },
@@ -932,12 +935,12 @@ function flattenStatementList(stmts, nameGen, options, stats) {
         {
           type: 'LocalStatement',
           names: [{ type: 'Identifier', name: dummyVar }],
-          init: [{ type: 'NumberLiteral', value: randomInt(1, 99), raw: '1' }],
+          init: [{ type: 'NumberLiteral', value: randomInt(1, 99), raw: '1', noEncode: true }],
         },
         {
           type: 'AssignmentStatement',
           targets: [{ type: 'Identifier', name: stateVar }],
-          values: [{ type: 'NumberLiteral', value: exitId, raw: String(exitId) }],
+          values: [{ type: 'NumberLiteral', value: exitId, raw: String(exitId), noEncode: true }],
         },
       ],
     });
@@ -953,7 +956,7 @@ function flattenStatementList(stmts, nameGen, options, stats) {
   out.push({
     type: 'LocalStatement',
     names: [{ type: 'Identifier', name: stateVar }],
-    init: [{ type: 'NumberLiteral', value: stateIds[0], raw: String(stateIds[0]) }],
+    init: [{ type: 'NumberLiteral', value: stateIds[0], raw: String(stateIds[0]), noEncode: true }],
   });
 
   out.push({
@@ -962,13 +965,14 @@ function flattenStatementList(stmts, nameGen, options, stats) {
       type: 'BinaryExpression',
       operator: '~=',
       left: { type: 'Identifier', name: stateVar },
-      right: { type: 'NumberLiteral', value: exitId, raw: String(exitId) },
+      right: { type: 'NumberLiteral', value: exitId, raw: String(exitId), noEncode: true },
     },
     body: [
       {
         type: 'IfStatement',
         branches: shuffledBranches,
-        alternate: null,
+        // Always include `else break end` so an unexpected state can NEVER freeze the client
+        alternate: [{ type: 'BreakStatement' }],
       },
     ],
   });
@@ -978,17 +982,17 @@ function flattenStatementList(stmts, nameGen, options, stats) {
 }
 
 function applyControlFlowAndPredicates(ast, nameGen, options, stats) {
-  function visitExpr(node) {
+  function visitExpr(node, inHotCallback = false) {
     if (!node) return;
     switch (node.type) {
       case 'FunctionExpression':
         node.body = visitBlock(node.body);
-        if (options.controlFlowFlattening) {
+        if (options.controlFlowFlattening && !inHotCallback) {
           node.body = flattenStatementList(node.body, nameGen, options, stats);
         }
         break;
       case 'ParenExpression':
-        visitExpr(node.expression);
+        visitExpr(node.expression, inHotCallback);
         break;
       case 'UnaryExpression':
         visitExpr(node.argument);
@@ -1008,10 +1012,12 @@ function applyControlFlowAndPredicates(ast, nameGen, options, stats) {
         visitExpr(node.callee);
         for (const a of node.args) visitExpr(a);
         break;
-      case 'MethodCallExpression':
+      case 'MethodCallExpression': {
         visitExpr(node.base);
-        for (const a of node.args) visitExpr(a);
+        const isHot = HOT_CALLBACK_METHODS.has(node.method);
+        for (const a of node.args) visitExpr(a, isHot);
         break;
+      }
       case 'TableConstructor':
         for (const f of node.fields) {
           if (f.type === 'TableComputedKey') visitExpr(f.key);
@@ -1119,11 +1125,9 @@ export function transformAst(ast, options) {
   const runtime = {
     tostringVar: nameGen.next(),
     bxorVar: nameGen.next(),
-    methodHelperVar: nameGen.next(),
-    decoderFnName: nameGen.next(),
+    constTableVar: nameGen.next(),
     usedTostring: false,
     usedBxor: false,
-    usedMethodHelper: false,
     antiTamper: Boolean(options.antiTamper),
     constantConfig: null,
   };
@@ -1131,6 +1135,7 @@ export function transformAst(ast, options) {
   const stats = {
     renamedLocals: 0,
     encodedStrings: 0,
+    uniqueStrings: 0,
     hiddenConstants: 0,
     uniqueConstants: 0,
     hiddenMembers: 0,
@@ -1143,10 +1148,9 @@ export function transformAst(ast, options) {
   // Pass 1: Interpolated strings -> tostring + concat
   runtime.usedTostring = desugarInterpolation(ast, runtime.tostringVar);
 
-  // Pass 2: Hide .Property, :Method(), and Table Keys before scope rename & pooling
+  // Pass 2: Hide .Property & table keys (keeps :Method() and FASTCALL native)
   if (options.hideConstants) {
-    const res = desugarMembersAndMethods(ast, runtime.methodHelperVar);
-    runtime.usedMethodHelper = res.usedMethodHelper;
+    const res = desugarMembersSafely(ast);
     stats.hiddenMembers = res.hiddenMembers;
   }
 
@@ -1155,21 +1159,22 @@ export function transformAst(ast, options) {
     stats.renamedLocals = renameLocals(ast, nameGen);
   }
 
-  // Pass 4: Pack strings / numbers / booleans into encrypted binary constant pool
+  // Pass 4: Pack strings / numbers / booleans into encrypted binary constant pool -> O(1) _C[idx]
   if (options.encodeStrings || options.hideConstants) {
-    const res = packConstants(ast, runtime.decoderFnName, options);
+    const res = packConstants(ast, runtime.constTableVar, options);
     stats.encodedStrings = res.encodedStrings;
+    stats.uniqueStrings = res.uniqueConstants;
     stats.hiddenConstants = res.hiddenConstants;
     stats.uniqueConstants = res.uniqueConstants;
     if (res.used) runtime.constantConfig = res.config;
   }
 
-  // Pass 5: Control Flow Flattening & Opaque Predicates
+  // Pass 5: Safe Control Flow Flattening & Opaque Predicates
   if (options.controlFlowFlattening || options.opaquePredicates) {
     applyControlFlowAndPredicates(ast, nameGen, options, stats);
   }
 
-  // Pass 6: Encode remaining integer literals (CFF state IDs + pool lookup indices)
+  // Pass 6: Encode remaining user integer literals (never slows down _C[idx] or CFF state IDs)
   if (options.encodeNumbers) {
     const res = encodeNumbers(ast, runtime.bxorVar);
     stats.encodedNumbers = res.encodedNumbers;
