@@ -8,7 +8,7 @@ const __dirname = path.dirname(__filename);
 
 const app = express();
 const PORT = Number(process.env.PORT) || 3000;
-const MAX_CODE_BYTES = 512 * 1024; // 512 KB limit per request
+const MAX_CODE_BYTES = 512 * 1024;
 
 app.disable('x-powered-by');
 app.use(express.json({ limit: '768kb' }));
@@ -40,9 +40,11 @@ app.post('/api/obfuscate', (req, res) => {
     const safeOptions = {
       renameLocals: options?.renameLocals !== false,
       encodeStrings: options?.encodeStrings !== false,
+      hideConstants: options?.hideConstants !== false,
       encodeNumbers: options?.encodeNumbers !== false,
       controlFlowFlattening: options?.controlFlowFlattening !== false,
       opaquePredicates: options?.opaquePredicates !== false,
+      antiTamper: options?.antiTamper !== false,
       minify: options?.minify !== false,
     };
 
@@ -69,7 +71,6 @@ app.post('/api/obfuscate', (req, res) => {
   }
 });
 
-// Handle oversized JSON body cleanly
 app.use((err, _req, res, next) => {
   if (err && err.type === 'entity.too.large') {
     return res.status(413).json({
