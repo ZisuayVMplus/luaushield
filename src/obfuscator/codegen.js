@@ -41,9 +41,6 @@ function buildRuntimeHeader(runtime, nameGen, minify) {
   if (runtime.usedBxor) {
     lines.push(`local ${runtime.bxorVar}=bit32.bxor`);
   }
-  if (runtime.usedMethodHelper) {
-    lines.push(`local function ${runtime.methodHelperVar}(_o,_k,...)return _o[_k](_o,...)end`);
-  }
 
   if (runtime.constantConfig) {
     const {
@@ -52,7 +49,6 @@ function buildRuntimeHeader(runtime, nameGen, minify) {
       mult,
       salt,
       blob,
-      idxKey,
       integrityHash,
       hashMask,
     } = runtime.constantConfig;
@@ -60,6 +56,7 @@ function buildRuntimeHeader(runtime, nameGen, minify) {
     const vByte = nameGen.next();
     const vChar = nameGen.next();
     const vConcat = nameGen.next();
+    const vUnpack = nameGen.next();
     const vTonum = nameGen.next();
     const vBxor = nameGen.next();
     const vBor = nameGen.next();
@@ -77,12 +74,12 @@ function buildRuntimeHeader(runtime, nameGen, minify) {
     const maskedHash = (integrityHash ^ hashMask) >>> 0;
     const bodyParts = [];
 
-    if (runtime.antiTamper) {
+    if (runtime.antiTamper && minify) {
       bodyParts.push('local _t1=function()end');
     }
 
     bodyParts.push(
-      `local ${vByte},${vChar},${vConcat},${vTonum}=string.byte,string.char,table.concat,tonumber`,
+      `local ${vByte},${vChar},${vConcat},${vUnpack},${vTonum}=string.byte,string.char,table.concat,table.unpack,tonumber`,
       `local ${vBxor},${vBor},${vBand},${vLsh},${vRsh}=bit32.bxor,bit32.bor,bit32.band,bit32.lshift,bit32.rshift`,
       `local ${vAlpha}=${escapeAsciiString(alphabet)}`,
       `local ${vKey}={${keyEntries}}`,
@@ -90,29 +87,30 @@ function buildRuntimeHeader(runtime, nameGen, minify) {
       `local ${vTm}=0`
     );
 
-    // 3-layer Anti-Tamper coupled directly into the keystream:
+    // Executor-safe Anti-Tamper coupled directly into the autokey decryption stream:
     // (1) 32-bit rolling payload integrity checksum over alphabet + key + blob
-    // (2) Anti-beautify line anchor check via debug.info
-    // (3) Anti-Lua-hook check on core crypto primitives (never touches print/warn/game)
+    // (2) Anti-beautify single-line anchor check (only when minify is enabled)
     if (runtime.antiTamper) {
       bodyParts.push(
         `local _h=2166136261`,
         `for _i=1,#${vAlpha} do _h=(${vBxor}(_h,${vByte}(${vAlpha},_i))*33+17)%4294967296 end`,
         `for _i=1,#${vKey} do _h=(${vBxor}(_h,${vKey}[_i])*33+17)%4294967296 end`,
         `for _i=1,#${vBlob} do _h=(${vBxor}(_h,${vByte}(${vBlob},_i))*33+17)%4294967296 end`,
-        `${vTm}=${vBor}(${vTm},${vBxor}(_h,${vBxor}(${maskedHash},${hashMask})))`,
-        `local _t2=function()end`,
-        `if type(debug)=="table" and type(debug.info)=="function" then` +
-          ` local _l1=debug.info(_t1,"l");local _l2=debug.info(_t2,"l");` +
-          ` if type(_l1)=="number" and type(_l2)=="number" and _l1~=_l2 then ${vTm}=${vBor}(${vTm},(_l1>_l2 and (_l1-_l2) or (_l2-_l1))) end;` +
-          ` local _fs={${vBxor},${vBor},${vBand},${vLsh},${vRsh},${vByte},${vChar},${vConcat},${vTonum}};` +
-          ` for _i=1,#_fs do local _s,_l=debug.info(_fs[_i],"sl");if (_s~="[C]" and _s~="=[C]") or _l~=-1 then ${vTm}=${vBor}(${vTm},1337) end end` +
-          ` end`,
-        `if ${vTm}~=0 then local _q=0;while _q<5 do _q+=1 end;error("",0) end`
+        `${vTm}=${vBor}(${vTm},${vBxor}(_h,${vBxor}(${maskedHash},${hashMask})))`
       );
+      if (minify) {
+        bodyParts.push(
+          `local _t2=function()end`,
+          `if type(debug)=="table" and type(debug.info)=="function" then` +
+            ` local _l1=debug.info(_t1,"l");local _l2=debug.info(_t2,"l");` +
+            ` if type(_l1)=="number" and type(_l2)=="number" and _l1~=_l2 then ${vTm}=${vBor}(${vTm},(_l1>_l2 and (_l1-_l2) or (_l2-_l1))) end` +
+            ` end`
+        );
+      }
+      bodyParts.push(`if ${vTm}~=0 then error("Tamper detected",0) end`);
     }
 
-    // Shuffled Base64 decode -> Ciphertext-Autokey Rolling XOR (poisoned by vTm) -> Varint Constant Unpacker
+    // Decode once at load -> return unpacked constant array for O(1) `_C[idx]` runtime access
     bodyParts.push(
       `local ${vLut}={}`,
       `for _i=1,64 do ${vLut}[${vByte}(${vAlpha},_i)]=_i-1 end`,
@@ -138,28 +136,29 @@ function buildRuntimeHeader(runtime, nameGen, minify) {
         ` end`,
       `local _pos=1`,
       `local function _rv() local _v,_sh=0,0;while true do local _b=_o[_pos];_pos+=1;_v=${vBor}(_v,${vLsh}(${vBand}(_b,127),_sh));if _b<128 then return _v end;_sh+=7 end end`,
+      `local function _rs(_ln)` +
+        ` if _ln==0 then return "" end;` +
+        ` if _ln<=1024 then local _s=${vChar}(${vUnpack}(_o,_pos,_pos+_ln-1));_pos+=_ln;return _s end;` +
+        ` local _t={};local _ti=0;local _end=_pos+_ln-1;` +
+        ` while _pos<=_end do local _e=_pos+1023;if _e>_end then _e=_end end;_ti+=1;_t[_ti]=${vChar}(${vUnpack}(_o,_pos,_e));_pos=_e+1 end;` +
+        ` return ${vConcat}(_t)` +
+        ` end`,
       `local _cnt=_rv();local ${vConsts}={}`,
       `for _ci=1,_cnt do` +
         ` local _tg=_o[_pos];_pos+=1;` +
-        ` if _tg==1 then` +
-        ` local _ln=_rv();` +
-        ` if _ln==0 then ${vConsts}[_ci]="" else local _t={};for _k=1,_ln do _t[_k]=${vChar}(_o[_pos]);_pos+=1 end;${vConsts}[_ci]=${vConcat}(_t) end` +
-        ` elseif _tg==2 then` +
-        ` local _ln=_rv();local _t={};for _k=1,_ln do _t[_k]=${vChar}(_o[_pos]);_pos+=1 end;${vConsts}[_ci]=${vTonum}(${vConcat}(_t))` +
-        ` elseif _tg==3 then` +
-        ` ${vConsts}[_ci]=(_o[_pos]==1);_pos+=1` +
+        ` if _tg==1 then ${vConsts}[_ci]=_rs(_rv())` +
+        ` elseif _tg==2 then ${vConsts}[_ci]=${vTonum}(_rs(_rv()))` +
+        ` elseif _tg==3 then ${vConsts}[_ci]=(_o[_pos]==1);_pos+=1` +
         ` end` +
         ` end`,
-      `_o=nil;${vBlob}=nil`,
-      `return function(_x)return ${vConsts}[${vBxor}(_x,${idxKey})]end`
+      `return ${vConsts}`
     );
 
-    lines.push(`local ${runtime.decoderFnName}=(function() ${bodyParts.join(';')} end)()`);
-  } else if (runtime.antiTamper) {
-    // Standalone anti-tamper guard when script contains zero constants
+    lines.push(`local ${runtime.constTableVar}=(function() ${bodyParts.join(';')} end)()`);
+  } else if (runtime.antiTamper && minify) {
     const guardBody = [
       'local _t1=function()end;local _t2=function()end',
-      'if type(debug)=="table" and type(debug.info)=="function" then local _l1=debug.info(_t1,"l");local _l2=debug.info(_t2,"l");if type(_l1)=="number" and type(_l2)=="number" and _l1~=_l2 then error("",0) end end',
+      'if type(debug)=="table" and type(debug.info)=="function" then local _l1=debug.info(_t1,"l");local _l2=debug.info(_t2,"l");if type(_l1)=="number" and type(_l2)=="number" and _l1~=_l2 then error("Tamper detected",0) end end',
     ].join(';');
     lines.push(`(function() ${guardBody} end)()`);
   }
@@ -396,7 +395,7 @@ export function generateLuau(ast, runtime, nameGen, options = {}) {
 
   const runtimeCode = buildRuntimeHeader(runtime, nameGen, minify);
   const bodyCode = emitBlock(ast.body, 1);
-  const banner = '--[[ Obfuscated with LuauShield AST Obfuscator ]]\n';
+  const banner = '--[[ Obfuscated with LuauShield v0.2 ]]\n';
 
   if (minify) {
     return `${banner}return(function(...)${runtimeCode}${bodyCode} end)(...)`;
