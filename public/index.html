@@ -20,9 +20,10 @@
       <div class="top-actions">
         <select id="exampleSelect" class="select-input" aria-label="Load sample script">
           <option value="">Load Roblox Sample...</option>
-          <option value="remote">1. RemoteEvent + Types + :: Cast</option>
-          <option value="inventory">2. Inventory Loop + Compound Ops</option>
-          <option value="interp">3. String Interpolation + Module OOP</option>
+          <option value="players">1. Players LocalPlayer Info</option>
+          <option value="remote">2. RemoteEvent + Types + :: Cast</option>
+          <option value="inventory">3. Inventory Loop + Compound Ops</option>
+          <option value="interp">4. String Interpolation + Module OOP</option>
         </select>
 
         <label class="btn btn-secondary" for="fileInput">
@@ -47,9 +48,11 @@
     <section class="options-bar" aria-label="Obfuscation options">
       <label class="toggle"><input type="checkbox" id="optRename" checked /> Rename Locals</label>
       <label class="toggle"><input type="checkbox" id="optStrings" checked /> Encode Strings</label>
+      <label class="toggle"><input type="checkbox" id="optHideConsts" checked /> Hide Constants &amp; APIs</label>
       <label class="toggle"><input type="checkbox" id="optNumbers" checked /> Encode Numbers</label>
       <label class="toggle"><input type="checkbox" id="optCff" checked /> Control Flow Flattening</label>
       <label class="toggle"><input type="checkbox" id="optOpaque" checked /> Opaque Predicates</label>
+      <label class="toggle"><input type="checkbox" id="optTamper" checked /> Anti-Tamper</label>
       <label class="toggle"><input type="checkbox" id="optMinify" checked /> Minify Output</label>
     </section>
 
