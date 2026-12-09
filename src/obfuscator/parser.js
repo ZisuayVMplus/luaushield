@@ -6,14 +6,13 @@ const BINARY_PRECEDENCE = {
   'or': [1, 1],
   'and': [2, 2],
   '<': [3, 3], '>': [3, 3], '<=': [3, 3], '>=': [3, 3], '~=': [3, 3], '==': [3, 3],
-  '..': [5, 4], // right-associative
+  '..': [5, 4],
   '+': [6, 6], '-': [6, 6],
   '*': [7, 7], '/': [7, 7], '//': [7, 7], '%': [7, 7],
-  '^': [10, 9], // right-associative
+  '^': [10, 9],
 };
 
 const UNARY_PRECEDENCE = 8;
-
 const BLOCK_TERMINATORS = new Set(['end', 'else', 'elseif', 'until']);
 
 function isAssignable(node) {
@@ -30,6 +29,10 @@ export function parseLuau(source) {
 
   function current() {
     return tokens[pos];
+  }
+
+  function previous() {
+    return pos > 0 ? tokens[pos - 1] : null;
   }
 
   function peek(offset = 1) {
@@ -52,6 +55,10 @@ export function parseLuau(source) {
 
   function isIdent(name, tok = current()) {
     return tok.type === TokenType.IDENT && (name === undefined || tok.value === name);
+  }
+
+  function isIdentOrKeyword(tok = current()) {
+    return tok.type === TokenType.IDENT || tok.type === TokenType.KEYWORD;
   }
 
   function expectKeyword(kw) {
@@ -94,15 +101,36 @@ export function parseLuau(source) {
     return false;
   }
 
-  // ---------- Luau Type Annotation Skipper ----------
+  function skipAttributes() {
+    while (isPunct('@')) {
+      advance();
+      if (matchPunct('[')) {
+        let depth = 1;
+        while (depth > 0 && current().type !== TokenType.EOF) {
+          if (matchPunct('[')) depth++;
+          else if (matchPunct(']')) depth--;
+          else advance();
+        }
+      } else {
+        expectIdent();
+        if (isPunct('(')) {
+          let depth = 0;
+          do {
+            if (matchPunct('(')) depth++;
+            else if (matchPunct(')')) depth--;
+            else advance();
+          } while (depth > 0 && current().type !== TokenType.EOF);
+        }
+      }
+    }
+  }
+
   function skipGenericParamList() {
     if (!isPunct('<')) return;
     expectPunct('<');
     while (!isPunct('>') && current().type !== TokenType.EOF) {
       if (isIdent()) advance();
-      if (matchPunct('...')) {
-        // generic type pack T...
-      }
+      matchPunct('...');
       if (matchPunct('=')) {
         skipType();
       }
@@ -115,18 +143,13 @@ export function parseLuau(source) {
     if (!isPunct('<')) return;
     expectPunct('<');
     while (!isPunct('>') && current().type !== TokenType.EOF) {
-      if (isPunct('(')) {
-        skipType();
-      } else {
-        skipType();
-      }
+      skipType();
       if (!matchPunct(',')) break;
     }
     expectPunct('>');
   }
 
   function skipType() {
-    // Allow leading | or & in Luau multiline union/intersection types
     while (isPunct('|') || isPunct('&')) advance();
     skipSimpleType();
     while (isPunct('|') || isPunct('&')) {
@@ -138,33 +161,29 @@ export function parseLuau(source) {
   function skipSimpleType() {
     const tok = current();
 
-    // Generic function type: <T>(x: T) -> T
     if (isPunct('<')) {
       skipGenericParamList();
       skipParenOrFunctionType();
-      if (matchPunct('?')) { /* optional */ }
+      matchPunct('?');
       return;
     }
 
-    // Parenthesized type or function type: (number) or (a: number) -> string
     if (isPunct('(')) {
       skipParenOrFunctionType();
-      if (matchPunct('?')) { /* optional */ }
+      matchPunct('?');
       return;
     }
 
-    // Variadic type pack: ...string
     if (isPunct('...')) {
       advance();
       skipSimpleType();
       return;
     }
 
-    // Table type: { [K]: V, prop: T, read x: number }
     if (isPunct('{')) {
       expectPunct('{');
       while (!isPunct('}') && current().type !== TokenType.EOF) {
-        if ((isIdent('read') || isIdent('write')) && (isIdent(undefined, peek(1)) || isPunct('[', peek(1)))) {
+        if ((isIdent('read') || isIdent('write')) && (isIdentOrKeyword(peek(1)) || isPunct('[', peek(1)))) {
           advance();
         }
         if (isPunct('[')) {
@@ -173,7 +192,7 @@ export function parseLuau(source) {
           expectPunct(']');
           expectPunct(':');
           skipType();
-        } else if (isIdent() && isPunct(':', peek(1))) {
+        } else if (isIdentOrKeyword() && isPunct(':', peek(1))) {
           advance();
           expectPunct(':');
           skipType();
@@ -183,28 +202,25 @@ export function parseLuau(source) {
         if (!matchPunct(',') && !matchPunct(';')) break;
       }
       expectPunct('}');
-      if (matchPunct('?')) { /* optional */ }
+      matchPunct('?');
       return;
     }
 
-    // typeof(expr)
     if (isIdent('typeof') && isPunct('(', peek(1))) {
       advance();
       expectPunct('(');
       parseExpression();
       expectPunct(')');
-      if (matchPunct('?')) { /* optional */ }
+      matchPunct('?');
       return;
     }
 
-    // Singleton literal types: nil, true, false, "literal"
     if (isKeyword('nil') || isKeyword('true') || isKeyword('false') || tok.type === TokenType.STRING) {
       advance();
-      if (matchPunct('?')) { /* optional */ }
+      matchPunct('?');
       return;
     }
 
-    // Named / module-qualified type: Players, Module.MyType<number>
     if (tok.type === TokenType.IDENT) {
       advance();
       while (matchPunct('.')) {
@@ -213,7 +229,8 @@ export function parseLuau(source) {
       if (isPunct('<')) {
         skipGenericArgList();
       }
-      if (matchPunct('?')) { /* optional */ }
+      matchPunct('...');
+      matchPunct('?');
       return;
     }
 
@@ -230,7 +247,7 @@ export function parseLuau(source) {
       if (isPunct('...')) {
         advance();
         skipType();
-      } else if (isIdent() && isPunct(':', peek(1))) {
+      } else if (isIdentOrKeyword() && isPunct(':', peek(1))) {
         advance();
         expectPunct(':');
         skipType();
@@ -258,7 +275,6 @@ export function parseLuau(source) {
     skipType();
   }
 
-  // ---------- Statements ----------
   function parseBlock() {
     const body = [];
     while (
@@ -306,20 +322,22 @@ export function parseLuau(source) {
   }
 
   function parseStatement() {
+    if (isPunct('@')) {
+      skipAttributes();
+    }
+
     const tok = current();
 
-    // Contextual Luau type alias: [export] type Foo<T> = ...
     if (isTypeAliasStart()) {
       if (isIdent('export')) advance();
-      advance(); // 'type'
+      advance();
       expectIdent();
       if (isPunct('<')) skipGenericParamList();
       expectPunct('=');
       skipType();
-      return null; // Strip type declarations from runtime AST
+      return null;
     }
 
-    // Contextual Luau continue
     if (isContinueStatementStart()) {
       advance();
       return { type: 'ContinueStatement', line: tok.line };
@@ -566,7 +584,6 @@ export function parseLuau(source) {
     const startTok = current();
     const first = parseSuffixedExpression();
 
-    // Compound assignment (+=, -=, ..=, etc.)
     if (current().type === TokenType.PUNCT && COMPOUND_OPS.has(current().value)) {
       if (!isAssignable(first)) {
         throw new LuauSyntaxError('Invalid left-hand side in compound assignment', startTok.line, startTok.column);
@@ -582,7 +599,6 @@ export function parseLuau(source) {
       };
     }
 
-    // Multiple / single assignment
     if (isPunct(',') || isPunct('=')) {
       if (!isAssignable(first)) {
         throw new LuauSyntaxError('Invalid assignment target', startTok.line, startTok.column);
@@ -605,7 +621,6 @@ export function parseLuau(source) {
       };
     }
 
-    // Standalone call statement
     if (first.type === 'CallExpression' || first.type === 'MethodCallExpression') {
       return {
         type: 'CallStatement',
@@ -615,13 +630,12 @@ export function parseLuau(source) {
     }
 
     throw new LuauSyntaxError(
-      `Expected assignment or function call, got unexpected expression`,
+      'Expected assignment or function call, got unexpected expression',
       startTok.line,
       startTok.column
     );
   }
 
-  // ---------- Expressions ----------
   function parseExpressionList() {
     const list = [parseExpression()];
     while (matchPunct(',')) {
@@ -634,12 +648,7 @@ export function parseLuau(source) {
     let left;
     const tok = current();
 
-    // Unary operators: not, #, -
-    if (
-      isKeyword('not', tok) ||
-      isPunct('#', tok) ||
-      isPunct('-', tok)
-    ) {
+    if (isKeyword('not', tok) || isPunct('#', tok) || isPunct('-', tok)) {
       const op = advance().value;
       const argument = parseExpression(UNARY_PRECEDENCE);
       left = { type: 'UnaryExpression', operator: op, argument };
@@ -647,7 +656,6 @@ export function parseLuau(source) {
       left = parseSimpleExpression();
     }
 
-    // Luau type cast (expr :: Type) — strip type at AST level
     while (matchPunct('::')) {
       skipType();
     }
@@ -678,6 +686,10 @@ export function parseLuau(source) {
   }
 
   function parseSimpleExpression() {
+    if (isPunct('@')) {
+      skipAttributes();
+    }
+
     const tok = current();
 
     if (tok.type === TokenType.NUMBER) {
@@ -729,7 +741,6 @@ export function parseLuau(source) {
       };
     }
 
-    // Luau if-then-else expression
     if (isKeyword('if')) {
       return parseIfExpression();
     }
@@ -738,7 +749,7 @@ export function parseLuau(source) {
   }
 
   function parseInterpolatedString() {
-    const first = advance(); // INTERP_START
+    const first = advance();
     const parts = [first.bytes];
     const expressions = [];
 
@@ -865,7 +876,11 @@ export function parseLuau(source) {
         const method = expectIdent();
         const args = parseCallArgs();
         expr = { type: 'MethodCallExpression', base: expr, method: method.value, args };
-      } else if (isPunct('(') || isPunct('{') || current().type === TokenType.STRING) {
+      } else if (
+        (isPunct('(') && previous() && current().line === previous().line) ||
+        isPunct('{') ||
+        current().type === TokenType.STRING
+      ) {
         const args = parseCallArgs();
         expr = { type: 'CallExpression', callee: expr, args };
       } else {
