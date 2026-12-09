@@ -32,7 +32,7 @@ const TWO_CHAR_PUNCTS = new Set([
 ]);
 const ONE_CHAR_PUNCTS = new Set([
   '+', '-', '*', '/', '%', '^', '#', '<', '>', '=',
-  '(', ')', '{', '}', '[', ']', ';', ':', ',', '.', '?', '|', '&',
+  '(', ')', '{', '}', '[', ']', ';', ':', ',', '.', '?', '|', '&', '@',
 ]);
 
 const utf8Encoder = new TextEncoder();
@@ -111,12 +111,10 @@ export function tokenize(source) {
   }
 
   function readLongString(level, startLine, startCol) {
-    // Consume opening [=*[
     advance();
     for (let i = 0; i < level; i++) advance();
     advance();
 
-    // Lua ignores an immediate first newline inside long brackets
     if (peek() === '\r' && peek(1) === '\n') {
       advance();
       advance();
@@ -225,7 +223,7 @@ export function tokenize(source) {
   }
 
   function readQuotedString(quote, startLine, startCol) {
-    advance(); // consume opening quote
+    advance();
     const bytes = [];
     while (pos < len) {
       const ch = peek();
@@ -366,7 +364,6 @@ export function tokenize(source) {
     return { type: TokenType.NUMBER, raw: clean, value, line: startLine, column: startCol };
   }
 
-  // Skip UTF-8 BOM or Unix shebang if present
   if (source.startsWith('\uFEFF')) pos++;
   if (source.startsWith('#!', pos)) {
     while (pos < len && peek() !== '\n') advance();
@@ -375,13 +372,11 @@ export function tokenize(source) {
   while (pos < len) {
     const ch = peek();
 
-    // Whitespace
     if (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r' || ch === '\f' || ch === '\v') {
       advance();
       continue;
     }
 
-    // Comments
     if (ch === '-' && peek(1) === '-') {
       const startLine = line;
       const startCol = col;
@@ -399,7 +394,6 @@ export function tokenize(source) {
     const startLine = line;
     const startCol = col;
 
-    // Brace tracking inside interpolated string expressions
     if (interpStack.length > 0) {
       if (ch === '{') {
         interpStack[interpStack.length - 1].braceDepth++;
@@ -410,7 +404,7 @@ export function tokenize(source) {
       if (ch === '}') {
         const top = interpStack[interpStack.length - 1];
         if (top.braceDepth === 0) {
-          advance(); // consume closing '}' of interpolation expression
+          advance();
           readInterpolatedSegment(false, startLine, startCol);
           continue;
         }
@@ -421,21 +415,18 @@ export function tokenize(source) {
       }
     }
 
-    // Interpolated string start
     if (ch === '`') {
       advance();
       readInterpolatedSegment(true, startLine, startCol);
       continue;
     }
 
-    // Quoted strings
     if (ch === '"' || ch === "'") {
       const { bytes } = readQuotedString(ch, startLine, startCol);
       tokens.push({ type: TokenType.STRING, bytes, line: startLine, column: startCol });
       continue;
     }
 
-    // Long strings
     if (ch === '[') {
       const level = checkLongBracketLevel();
       if (level >= 0) {
@@ -445,13 +436,11 @@ export function tokenize(source) {
       }
     }
 
-    // Numbers
     if (isDigit(ch) || (ch === '.' && isDigit(peek(1)))) {
       tokens.push(readNumber(startLine, startCol));
       continue;
     }
 
-    // Identifiers and keywords
     if (isIdentStart(ch)) {
       let ident = '';
       while (pos < len && isIdentPart(peek())) {
@@ -465,7 +454,6 @@ export function tokenize(source) {
       continue;
     }
 
-    // Multi-char punctuators
     const three = source.slice(pos, pos + 3);
     if (THREE_CHAR_PUNCTS.has(three)) {
       advance(); advance(); advance();
