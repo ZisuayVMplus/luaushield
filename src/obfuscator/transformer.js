@@ -28,6 +28,11 @@ const RESERVED_NAMES = new Set([
 ]);
 
 const BASE64_STANDARD = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+const utf8Encoder = new TextEncoder();
+
+function toUtf8Bytes(str) {
+  return Array.from(utf8Encoder.encode(str));
+}
 
 function randomInt(min, max) {
   return crypto.randomInt(min, max + 1);
@@ -62,6 +67,7 @@ class NameGenerator {
   }
 }
 
+// ---------- AST Traversal Helpers ----------
 function transformExpr(node, visitor) {
   if (!node) return node;
   let current = node;
@@ -184,7 +190,7 @@ function transformBlock(stmts, visitor) {
   return visitor.block ? visitor.block(result) : result;
 }
 
-// Pass 1: Desugar Interpolated Strings
+// ---------- Pass 1: Desugar Interpolated Strings ----------
 function desugarInterpolation(ast, tostringVar) {
   let usedTostring = false;
 
@@ -227,7 +233,87 @@ function desugarInterpolation(ast, tostringVar) {
   return usedTostring;
 }
 
-// Pass 2: Lexical Scope Analysis & Safe Local Renaming
+// ---------- Pass 2: Hide .Property, :Method(), and Table Keys ----------
+function desugarMembersAndMethods(ast, methodHelperVar) {
+  let usedMethodHelper = false;
+  let hiddenMembers = 0;
+
+  // Step 2A: Rewrite `function A.B(...)` and `function A:B(...)` to assignments
+  // so the property name becomes a normal MemberExpression that can be hidden
+  ast.body = transformBlock(ast.body, {
+    stmt(stmt) {
+      if (stmt.type === 'FunctionStatement' && stmt.target.type === 'MemberExpression') {
+        const params = stmt.isMethod
+          ? [{ type: 'Identifier', name: 'self' }, ...stmt.params]
+          : stmt.params;
+        const cleanTarget = {
+          type: 'MemberExpression',
+          base: stmt.target.base,
+          property: stmt.target.property,
+        };
+        return {
+          type: 'AssignmentStatement',
+          targets: [cleanTarget],
+          values: [
+            {
+              type: 'FunctionExpression',
+              params,
+              isVararg: stmt.isVararg,
+              body: stmt.body,
+            },
+          ],
+          line: stmt.line,
+        };
+      }
+      return stmt;
+    },
+  });
+
+  // Step 2B: Convert .Property -> ["Property"], { k = v } -> { ["k"] = v }, obj:Method(...) -> _M(obj, "Method", ...)
+  ast.body = transformBlock(ast.body, {
+    expr(node) {
+      if (node.type === 'MemberExpression') {
+        hiddenMembers++;
+        return {
+          type: 'IndexExpression',
+          base: node.base,
+          index: { type: 'StringLiteral', bytes: toUtf8Bytes(node.property) },
+        };
+      }
+      if (node.type === 'MethodCallExpression') {
+        usedMethodHelper = true;
+        hiddenMembers++;
+        return {
+          type: 'CallExpression',
+          callee: { type: 'Identifier', name: methodHelperVar },
+          args: [
+            node.base,
+            { type: 'StringLiteral', bytes: toUtf8Bytes(node.method) },
+            ...node.args,
+          ],
+        };
+      }
+      if (node.type === 'TableConstructor') {
+        for (let i = 0; i < node.fields.length; i++) {
+          const f = node.fields[i];
+          if (f.type === 'TableNamedKey') {
+            hiddenMembers++;
+            node.fields[i] = {
+              type: 'TableComputedKey',
+              key: { type: 'StringLiteral', bytes: toUtf8Bytes(f.key) },
+              value: f.value,
+            };
+          }
+        }
+      }
+      return node;
+    },
+  });
+
+  return { usedMethodHelper, hiddenMembers };
+}
+
+// ---------- Pass 3: Lexical Scope Analysis & Safe Local Renaming ----------
 function renameLocals(ast, nameGen) {
   let renamedCount = 0;
 
@@ -404,14 +490,27 @@ function renameLocals(ast, nameGen) {
   return renamedCount;
 }
 
-// Pass 3: String Pool Encoding (Shuffled Base64 + Rolling XOR)
-export function encodeBytesWithCipher(bytes, alphabet, key, mult, salt) {
-  if (bytes.length === 0) return '';
-  const encrypted = new Array(bytes.length);
-  for (let i = 0; i < bytes.length; i++) {
+// ---------- Pass 4: Unified Encrypted Constant Pool + Integrity Hash ----------
+function writeVarint(bytes, value) {
+  let v = value >>> 0;
+  while (v >= 0x80) {
+    bytes.push((v & 0x7f) | 0x80);
+    v >>>= 7;
+  }
+  bytes.push(v);
+}
+
+export function encodeStreamWithAutokeyCipher(streamBytes, alphabet, key, mult, salt) {
+  if (streamBytes.length === 0) return '';
+  const encrypted = new Array(streamBytes.length);
+  let state = salt & 0xff;
+
+  for (let i = 0; i < streamBytes.length; i++) {
     const k = key[i % key.length];
-    const mask = (k + ((i * mult + salt) % 256)) % 256;
-    encrypted[i] = (bytes[i] ^ mask) & 0xff;
+    const mask = (k + state + ((i * mult) & 0xff)) & 0xff;
+    const enc = (streamBytes[i] ^ mask) & 0xff;
+    encrypted[i] = enc;
+    state = (state * 13 + enc + 7) & 0xff;
   }
 
   let out = '';
@@ -434,45 +533,156 @@ export function encodeBytesWithCipher(bytes, alphabet, key, mult, salt) {
   return out;
 }
 
-function encodeStrings(ast, decoderFnName) {
-  const alphabet = shuffleArray(BASE64_STANDARD.split('')).join('');
-  const keyLen = randomInt(8, 16);
-  const key = Array.from({ length: keyLen }, () => randomInt(1, 254));
-  const mult = randomInt(3, 29) | 1;
-  const salt = randomInt(17, 239);
+// Exact uint32 rolling integrity hash — matches Luau runtime bit-for-bit
+export function computeIntegrityHash(alphabet, key, blob) {
+  let h = 2166136261; // 0x811c9dc5
+  for (let i = 0; i < alphabet.length; i++) {
+    h = ((((h ^ alphabet.charCodeAt(i)) >>> 0) * 33) + 17) % 4294967296;
+  }
+  for (let i = 0; i < key.length; i++) {
+    h = ((((h ^ key[i]) >>> 0) * 33) + 17) % 4294967296;
+  }
+  for (let i = 0; i < blob.length; i++) {
+    h = ((((h ^ blob.charCodeAt(i)) >>> 0) * 33) + 17) % 4294967296;
+  }
+  return h;
+}
 
-  const pool = [];
+export function buildPackedConstantStream(entries) {
+  const stream = [];
+  writeVarint(stream, entries.length);
+  for (const entry of entries) {
+    stream.push(entry.kind);
+    if (entry.kind === 1 || entry.kind === 2) {
+      writeVarint(stream, entry.bytes.length);
+      for (let i = 0; i < entry.bytes.length; i++) {
+        stream.push(entry.bytes[i]);
+      }
+    } else if (entry.kind === 3) {
+      stream.push(entry.value ? 1 : 0);
+    }
+  }
+  return stream;
+}
+
+function packConstants(ast, decoderFnName, options) {
+  const includeStrings = Boolean(options.encodeStrings || options.hideConstants);
+  const includeNumbersAndBools = Boolean(options.hideConstants);
+
+  const rawEntries = [];
   const dedup = new Map();
-  let encodedRefs = 0;
+  const placeholderNodes = []; // { callNode, rawIdx }
+  let encodedStrings = 0;
+  let hiddenConstants = 0;
+
+  function intern(sig, entry) {
+    let idx = dedup.get(sig);
+    if (idx === undefined) {
+      idx = rawEntries.length;
+      rawEntries.push(entry);
+      dedup.set(sig, idx);
+    }
+    return idx;
+  }
 
   ast.body = transformBlock(ast.body, {
     expr(node) {
-      if (node.type !== 'StringLiteral') return node;
-      const sig = node.bytes.join(',');
-      let idx = dedup.get(sig);
-      if (idx === undefined) {
-        pool.push(encodeBytesWithCipher(node.bytes, alphabet, key, mult, salt));
-        idx = pool.length;
-        dedup.set(sig, idx);
+      if (node.type === 'StringLiteral' && includeStrings) {
+        const sig = `S:${node.bytes.join(',')}`;
+        const rawIdx = intern(sig, { kind: 1, bytes: node.bytes });
+        encodedStrings++;
+        hiddenConstants++;
+        const callNode = {
+          type: 'CallExpression',
+          callee: { type: 'Identifier', name: decoderFnName },
+          args: [{ type: 'NumberLiteral', value: 0, raw: '0' }],
+        };
+        placeholderNodes.push({ callNode, rawIdx });
+        return callNode;
       }
-      encodedRefs++;
-      return {
-        type: 'CallExpression',
-        callee: { type: 'Identifier', name: decoderFnName },
-        args: [{ type: 'NumberLiteral', value: idx, raw: String(idx) }],
-      };
+
+      if (node.type === 'NumberLiteral' && includeNumbersAndBools && Number.isFinite(node.value)) {
+        const numStr = String(node.value);
+        const sig = `N:${numStr}`;
+        const rawIdx = intern(sig, { kind: 2, bytes: toUtf8Bytes(numStr) });
+        hiddenConstants++;
+        const callNode = {
+          type: 'CallExpression',
+          callee: { type: 'Identifier', name: decoderFnName },
+          args: [{ type: 'NumberLiteral', value: 0, raw: '0' }],
+        };
+        placeholderNodes.push({ callNode, rawIdx });
+        return callNode;
+      }
+
+      if (node.type === 'BooleanLiteral' && includeNumbersAndBools) {
+        const sig = `B:${node.value ? 1 : 0}`;
+        const rawIdx = intern(sig, { kind: 3, value: node.value });
+        hiddenConstants++;
+        const callNode = {
+          type: 'CallExpression',
+          callee: { type: 'Identifier', name: decoderFnName },
+          args: [{ type: 'NumberLiteral', value: 0, raw: '0' }],
+        };
+        placeholderNodes.push({ callNode, rawIdx });
+        return callNode;
+      }
+
+      return node;
     },
   });
 
+  if (rawEntries.length === 0) {
+    return { used: false, encodedStrings: 0, hiddenConstants: 0, uniqueConstants: 0, config: null };
+  }
+
+  // Randomly shuffle constant pool order & XOR-mask every lookup index
+  const order = shuffleArray(rawEntries.map((_, i) => i));
+  const rawToFinal = new Array(rawEntries.length);
+  const shuffledEntries = new Array(rawEntries.length);
+  for (let finalPos = 0; finalPos < order.length; finalPos++) {
+    const rawIdx = order[finalPos];
+    shuffledEntries[finalPos] = rawEntries[rawIdx];
+    rawToFinal[rawIdx] = finalPos + 1; // 1-based Luau array index
+  }
+
+  const idxKey = randomInt(0x1000, 0xefff);
+  for (const item of placeholderNodes) {
+    const finalIdx = rawToFinal[item.rawIdx];
+    const masked = (finalIdx ^ idxKey) >>> 0;
+    item.callNode.args[0] = { type: 'NumberLiteral', value: masked, raw: String(masked) };
+  }
+
+  const alphabet = shuffleArray(BASE64_STANDARD.split('')).join('');
+  const keyLen = randomInt(10, 20);
+  const key = Array.from({ length: keyLen }, () => randomInt(1, 254));
+  const mult = randomInt(3, 47) | 1;
+  const salt = randomInt(19, 239);
+
+  const stream = buildPackedConstantStream(shuffledEntries);
+  const blob = encodeStreamWithAutokeyCipher(stream, alphabet, key, mult, salt);
+  const integrityHash = computeIntegrityHash(alphabet, key, blob);
+  const hashMask = randomInt(0x10000, 0x7fffffff);
+
   return {
-    used: pool.length > 0,
-    encodedRefs,
-    uniqueStrings: pool.length,
-    config: { alphabet, key, mult, salt, pool },
+    used: true,
+    encodedStrings,
+    hiddenConstants,
+    uniqueConstants: shuffledEntries.length,
+    config: {
+      alphabet,
+      key,
+      mult,
+      salt,
+      blob,
+      idxKey,
+      integrityHash,
+      hashMask,
+    },
   };
 }
 
-// Pass 4: Safe Number Encoding
+// ---------- Pass 5: Safe Number Encoding ----------
 function encodeNumbers(ast, bxorVar) {
   let encodedNumbers = 0;
   let usedBxor = false;
@@ -548,7 +758,7 @@ function encodeNumbers(ast, bxorVar) {
   return { encodedNumbers, usedBxor };
 }
 
-// Pass 5: Safe Control Flow Flattening & Opaque Predicates
+// ---------- Pass 6: Safe Control Flow Flattening & Opaque Predicates ----------
 function makeOpaqueTrue() {
   const a = randomInt(3, 47);
   const b = randomInt(1, 29);
@@ -660,7 +870,6 @@ function flattenStatementList(stmts, nameGen, options, stats) {
     }
   }
 
-  // Respect Luau's 200-local register limit on large scripts
   if (hoisted.length > 80 || normalized.length < 2) return stmts;
 
   const stateVar = nameGen.next();
@@ -910,38 +1119,57 @@ export function transformAst(ast, options) {
   const runtime = {
     tostringVar: nameGen.next(),
     bxorVar: nameGen.next(),
+    methodHelperVar: nameGen.next(),
     decoderFnName: nameGen.next(),
     usedTostring: false,
     usedBxor: false,
-    stringConfig: null,
+    usedMethodHelper: false,
+    antiTamper: Boolean(options.antiTamper),
+    constantConfig: null,
   };
 
   const stats = {
     renamedLocals: 0,
     encodedStrings: 0,
-    uniqueStrings: 0,
+    hiddenConstants: 0,
+    uniqueConstants: 0,
+    hiddenMembers: 0,
     encodedNumbers: 0,
     flattenedBlocks: 0,
     opaquePredicatesInjected: 0,
+    antiTamperEnabled: Boolean(options.antiTamper),
   };
 
+  // Pass 1: Interpolated strings -> tostring + concat
   runtime.usedTostring = desugarInterpolation(ast, runtime.tostringVar);
 
+  // Pass 2: Hide .Property, :Method(), and Table Keys before scope rename & pooling
+  if (options.hideConstants) {
+    const res = desugarMembersAndMethods(ast, runtime.methodHelperVar);
+    runtime.usedMethodHelper = res.usedMethodHelper;
+    stats.hiddenMembers = res.hiddenMembers;
+  }
+
+  // Pass 3: Rename local variables safely
   if (options.renameLocals) {
     stats.renamedLocals = renameLocals(ast, nameGen);
   }
 
-  if (options.encodeStrings) {
-    const res = encodeStrings(ast, runtime.decoderFnName);
-    stats.encodedStrings = res.encodedRefs;
-    stats.uniqueStrings = res.uniqueStrings;
-    if (res.used) runtime.stringConfig = res.config;
+  // Pass 4: Pack strings / numbers / booleans into encrypted binary constant pool
+  if (options.encodeStrings || options.hideConstants) {
+    const res = packConstants(ast, runtime.decoderFnName, options);
+    stats.encodedStrings = res.encodedStrings;
+    stats.hiddenConstants = res.hiddenConstants;
+    stats.uniqueConstants = res.uniqueConstants;
+    if (res.used) runtime.constantConfig = res.config;
   }
 
+  // Pass 5: Control Flow Flattening & Opaque Predicates
   if (options.controlFlowFlattening || options.opaquePredicates) {
     applyControlFlowAndPredicates(ast, nameGen, options, stats);
   }
 
+  // Pass 6: Encode remaining integer literals (CFF state IDs + pool lookup indices)
   if (options.encodeNumbers) {
     const res = encodeNumbers(ast, runtime.bxorVar);
     stats.encodedNumbers = res.encodedNumbers;
