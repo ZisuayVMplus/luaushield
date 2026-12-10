@@ -1,21 +1,63 @@
 import crypto from 'node:crypto';
 
-function encodeCustomBase64(uint8, alphabet, padChar) {
+function encodeCustomBase85(uint8, alphabet) {
   let out = '';
   const len = uint8.length;
-  for (let i = 0; i < len; i += 3) {
+  for (let i = 0; i < len; i += 4) {
+    const rem = Math.min(4, len - i);
     const b0 = uint8[i];
-    const has1 = i + 1 < len;
-    const has2 = i + 2 < len;
-    const b1 = has1 ? uint8[i + 1] : 0;
-    const b2 = has2 ? uint8[i + 2] : 0;
-    const triple = (b0 << 16) | (b1 << 8) | b2;
-    out += alphabet[(triple >>> 18) & 63];
-    out += alphabet[(triple >>> 12) & 63];
-    out += has1 ? alphabet[(triple >>> 6) & 63] : padChar;
-    out += has2 ? alphabet[triple & 63] : padChar;
+    const b1 = rem > 1 ? uint8[i + 1] : 0;
+    const b2 = rem > 2 ? uint8[i + 2] : 0;
+    const b3 = rem > 3 ? uint8[i + 3] : 0;
+
+    let val = (((b0 * 256 + b1) * 256 + b2) * 256 + b3) >>> 0;
+    const d4 = val % 85;
+    val = Math.floor(val / 85);
+    const d3 = val % 85;
+    val = Math.floor(val / 85);
+    const d2 = val % 85;
+    val = Math.floor(val / 85);
+    const d1 = val % 85;
+    const d0 = Math.floor(val / 85);
+
+    const digits = [d0, d1, d2, d3, d4];
+    const emitCount = rem === 4 ? 5 : rem + 1;
+    for (let k = 0; k < emitCount; k++) {
+      out += alphabet[digits[k]];
+    }
   }
   return out;
+}
+
+function computeArxIntegrityHash(bytes, buildLayout) {
+  const {
+    arxSeed,
+    arxMul,
+    arxAdd,
+    arxRot1,
+    arxShift2,
+    arxFinalWord,
+    arxFallback,
+    hookToken,
+  } = buildLayout;
+
+  let h = arxSeed >>> 0;
+  for (let i = 0; i < bytes.length; i++) {
+    const mixedByte = (bytes[i] + ((i * 13) & 0xff)) & 0xff;
+    h = (h ^ mixedByte) >>> 0;
+    h = (h * arxMul) % 4294967296;
+    h = (h + arxAdd) % 4294967296;
+    h = ((h << arxRot1) | (h >>> (32 - arxRot1))) >>> 0;
+  }
+
+  h = (h ^ (h >>> arxShift2)) >>> 0;
+  h = (h * arxMul) % 4294967296;
+  h = (h ^ arxFinalWord) >>> 0;
+  if (h === 0) {
+    h = arxFallback >>> 0;
+  }
+
+  return (h ^ hookToken) >>> 0;
 }
 
 export function serializeAndEncryptBytecode(mainProto, buildLayout) {
@@ -120,17 +162,15 @@ export function serializeAndEncryptBytecode(mainProto, buildLayout) {
 
   writeProto(mainProto);
 
-  // Triple integrity checksum binding dispMask, argKey, and lazy string key
-  let csum1 = 0;
-  let csum2 = 0;
-  for (let i = 0; i < bytes.length; i++) {
-    const b = bytes[i];
-    csum1 = (csum1 + b * ((i % 17) + 1)) % 256;
-    csum2 = (csum2 + (b ^ ((i * 7) & 0xff))) % 256;
-  }
-  buildLayout.storedDispMask = buildLayout.dispMask ^ csum1;
-  buildLayout.storedArgKey = buildLayout.argKey ^ csum2;
-  buildLayout.storedStrKey = buildLayout.strKey ^ ((csum1 + csum2) & 0xff);
+  // 32-bit ARX + FNV-1a Integrity Mixer binding dispMask, argKey, and lazy string key
+  const integrityHash = computeArxIntegrityHash(bytes, buildLayout);
+  const h0 = integrityHash & 0xff;
+  const h1 = (integrityHash >>> 8) & 0xff;
+  const h2 = (integrityHash >>> 16) & 0xff;
+
+  buildLayout.storedDispMask = buildLayout.dispMask ^ h0;
+  buildLayout.storedArgKey = buildLayout.argKey ^ h1;
+  buildLayout.storedStrKey = buildLayout.strKey ^ h2;
 
   // Layer 1: Dynamic Fisher-Yates S-Box
   const sbox = new Uint8Array(256);
@@ -176,5 +216,5 @@ export function serializeAndEncryptBytecode(mainProto, buildLayout) {
     prev = cipherByte;
   }
 
-  return encodeCustomBase64(encrypted, buildLayout.b64Alphabet, buildLayout.b64Pad);
+  return encodeCustomBase85(encrypted, buildLayout.b85Alphabet);
 }
