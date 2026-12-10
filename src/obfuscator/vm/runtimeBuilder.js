@@ -22,7 +22,6 @@ function createIdentGenerator() {
 export function buildLuauVmWrapper(encryptedB64, buildLayout, options = {}) {
   const id = createIdentGenerator();
 
-  // Randomize every single internal VM variable name
   const v = {
     payload: id(),
     b64Alpha: id(),
@@ -44,10 +43,11 @@ export function buildLuauVmWrapper(encryptedB64, buildLayout, options = {}) {
     lshift: id(),
     schar: id(),
     sbyte: id(),
-    ssub: id(),
     tunpack: id(),
+    tpack: id(),
     tcreate: id(),
-    tinsert: id(),
+    tclear: id(),
+    tconcat: id(),
     mfloor: id(),
     mldexp: id(),
     env: id(),
@@ -57,177 +57,111 @@ export function buildLuauVmWrapper(encryptedB64, buildLayout, options = {}) {
 
   const op = buildLayout.opMap;
 
-  // Build shuffled opcode dispatch branches
   const handlers = [
-    {
-      code: op.LOADK,
-      body: `R[A] = K[B]`,
-    },
-    {
-      code: op.LOADNIL,
-      body: `for i = A, A + B - 1 do R[i] = nil end`,
-    },
-    {
-      code: op.LOADBOOL,
-      body: `R[A] = (B ~= 0); if C ~= 0 then pc = pc + 1 end`,
-    },
-    {
-      code: op.MOVE,
-      body: `R[A] = R[B]`,
-    },
-    {
-      code: op.NEWBOX,
-      body: `R[A] = { R[B] }`,
-    },
-    {
-      code: op.GETBOX,
-      body: `R[A] = R[B][1]`,
-    },
-    {
-      code: op.SETBOX,
-      body: `R[B][1] = R[A]`,
-    },
-    {
-      code: op.GETUPVAL,
-      body: `R[A] = upvals[B][1]`,
-    },
-    {
-      code: op.SETUPVAL,
-      body: `upvals[B][1] = R[A]`,
-    },
-    {
-      code: op.GETGLOBAL,
-      body: `R[A] = ${v.env}[K[B]]`,
-    },
-    {
-      code: op.SETGLOBAL,
-      body: `${v.env}[K[B]] = R[A]`,
-    },
-    {
-      code: op.NEWTABLE,
-      body: `R[A] = {}`,
-    },
-    {
-      code: op.GETTABLE,
-      body: `R[A] = R[B][R[C]]`,
-    },
-    {
-      code: op.SETTABLE,
-      body: `R[A][R[B]] = R[C]`,
-    },
-    {
-      code: op.GETFIELD,
-      body: `R[A] = R[B][K[C]]`,
-    },
-    {
-      code: op.SETFIELD,
-      body: `R[A][K[B]] = R[C]`,
-    },
+    { code: op.LOADK, body: `R[A] = K[B]` },
+    { code: op.LOADNIL, body: `for i = A, A + B - 1 do R[i] = nil end` },
+    { code: op.LOADBOOL, body: `R[A] = (B ~= 0); if C ~= 0 then pc = pc + 1 end` },
+    { code: op.MOVE, body: `R[A] = R[B]` },
+    { code: op.NEWBOX, body: `R[A] = { R[B] }` },
+    { code: op.GETBOX, body: `R[A] = R[B][1]` },
+    { code: op.SETBOX, body: `R[B][1] = R[A]` },
+    { code: op.GETUPVAL, body: `R[A] = upvals[B][1]` },
+    { code: op.SETUPVAL, body: `upvals[B][1] = R[A]` },
+    { code: op.GETGLOBAL, body: `R[A] = ${v.env}[K[B]]` },
+    { code: op.SETGLOBAL, body: `${v.env}[K[B]] = R[A]` },
+    { code: op.NEWTABLE, body: `R[A] = {}` },
+    { code: op.GETTABLE, body: `R[A] = R[B][R[C]]` },
+    { code: op.SETTABLE, body: `R[A][R[B]] = R[C]` },
+    { code: op.GETFIELD, body: `R[A] = R[B][K[C]]` },
+    { code: op.SETFIELD, body: `R[A][K[B]] = R[C]` },
     {
       code: op.SETLIST,
       body: `local tbl = R[A]; local lim = (B == -1) and (top - A) or B; for i = 1, lim do tbl[C + i - 1] = R[A + i] end`,
     },
-    {
-      code: op.SELF,
-      body: `local obj = R[B]; R[A + 1] = obj; R[A] = obj[K[C]]`,
-    },
-    {
-      code: op.ADD,
-      body: `R[A] = R[B] + R[C]`,
-    },
-    {
-      code: op.SUB,
-      body: `R[A] = R[B] - R[C]`,
-    },
-    {
-      code: op.MUL,
-      body: `R[A] = R[B] * R[C]`,
-    },
-    {
-      code: op.DIV,
-      body: `R[A] = R[B] / R[C]`,
-    },
-    {
-      code: op.IDIV,
-      body: `R[A] = ${v.mfloor}(R[B] / R[C])`,
-    },
-    {
-      code: op.MOD,
-      body: `R[A] = R[B] % R[C]`,
-    },
-    {
-      code: op.POW,
-      body: `R[A] = R[B] ^ R[C]`,
-    },
-    {
-      code: op.CONCAT,
-      body: `R[A] = R[B] .. R[C]`,
-    },
-    {
-      code: op.UNM,
-      body: `R[A] = -R[B]`,
-    },
-    {
-      code: op.NOT,
-      body: `R[A] = not R[B]`,
-    },
-    {
-      code: op.LEN,
-      body: `R[A] = #R[B]`,
-    },
-    {
-      code: op.TOSTR,
-      body: `R[A] = tostring(R[B])`,
-    },
-    {
-      code: op.EQ,
-      body: `R[A] = (R[B] == R[C])`,
-    },
-    {
-      code: op.NEQ,
-      body: `R[A] = (R[B] ~= R[C])`,
-    },
-    {
-      code: op.LT,
-      body: `R[A] = (R[B] < R[C])`,
-    },
-    {
-      code: op.LE,
-      body: `R[A] = (R[B] <= R[C])`,
-    },
-    {
-      code: op.JMP,
-      body: `pc = B`,
-    },
-    {
-      code: op.JMPF,
-      body: `if not R[A] then pc = B end`,
-    },
-    {
-      code: op.JMPT,
-      body: `if R[A] then pc = B end`,
-    },
+    { code: op.SELF, body: `local obj = R[B]; R[A + 1] = obj; R[A] = obj[K[C]]` },
+    { code: op.ADD, body: `R[A] = R[B] + R[C]` },
+    { code: op.SUB, body: `R[A] = R[B] - R[C]` },
+    { code: op.MUL, body: `R[A] = R[B] * R[C]` },
+    { code: op.DIV, body: `R[A] = R[B] / R[C]` },
+    { code: op.IDIV, body: `R[A] = ${v.mfloor}(R[B] / R[C])` },
+    { code: op.MOD, body: `R[A] = R[B] % R[C]` },
+    { code: op.POW, body: `R[A] = R[B] ^ R[C]` },
+    { code: op.CONCAT, body: `R[A] = R[B] .. R[C]` },
+    { code: op.UNM, body: `R[A] = -R[B]` },
+    { code: op.NOT, body: `R[A] = not R[B]` },
+    { code: op.LEN, body: `R[A] = #R[B]` },
+    { code: op.TOSTR, body: `R[A] = tostring(R[B])` },
+    { code: op.EQ, body: `R[A] = (R[B] == R[C])` },
+    { code: op.NEQ, body: `R[A] = (R[B] ~= R[C])` },
+    { code: op.LT, body: `R[A] = (R[B] < R[C])` },
+    { code: op.LE, body: `R[A] = (R[B] <= R[C])` },
+    { code: op.JMP, body: `pc = B` },
+    { code: op.JMPF, body: `if not R[A] then pc = B end` },
+    { code: op.JMPT, body: `if R[A] then pc = B end` },
     {
       code: op.CALL,
       body: `
         local fn = R[A]
-        local argc = (B == -1) and (top - A) or B
-        local res = table.pack(fn(${v.tunpack}(R, A + 1, A + argc)))
-        if C == -1 then
-          for i = 1, res.n do R[A + i - 1] = res[i] end
-          top = A + res.n - 1
-        elseif C > 0 then
-          for i = 1, C do R[A + i - 1] = res[i] end
-          top = A + C - 1
+        if C == 1 then
+          if B == 0 then
+            R[A] = fn()
+          elseif B == 1 then
+            R[A] = fn(R[A + 1])
+          elseif B == 2 then
+            R[A] = fn(R[A + 1], R[A + 2])
+          elseif B == 3 then
+            R[A] = fn(R[A + 1], R[A + 2], R[A + 3])
+          elseif B == 4 then
+            R[A] = fn(R[A + 1], R[A + 2], R[A + 3], R[A + 4])
+          else
+            local argc = (B == -1) and (top - A) or B
+            R[A] = fn(${v.tunpack}(R, A + 1, A + argc))
+          end
+          top = A
+        elseif C == 0 then
+          if B == 0 then
+            fn()
+          elseif B == 1 then
+            fn(R[A + 1])
+          elseif B == 2 then
+            fn(R[A + 1], R[A + 2])
+          elseif B == 3 then
+            fn(R[A + 1], R[A + 2], R[A + 3])
+          elseif B == 4 then
+            fn(R[A + 1], R[A + 2], R[A + 3], R[A + 4])
+          else
+            local argc = (B == -1) and (top - A) or B
+            fn(${v.tunpack}(R, A + 1, A + argc))
+          end
+        else
+          local argc = (B == -1) and (top - A) or B
+          local res = ${v.tpack}(fn(${v.tunpack}(R, A + 1, A + argc)))
+          if C == -1 then
+            for i = 1, res.n do R[A + i - 1] = res[i] end
+            top = A + res.n - 1
+          else
+            for i = 1, C do R[A + i - 1] = res[i] end
+            top = A + C - 1
+          end
         end
       `,
     },
     {
       code: op.RETURN,
       body: `
-        if B == 0 then return end
+        if B == 0 then
+          if ${v.tclear} then ${v.tclear}(R); proto._p = R end
+          return
+        elseif B == 1 then
+          local rv = R[A]
+          if ${v.tclear} then ${v.tclear}(R); proto._p = R end
+          return rv
+        end
         local cnt = (B == -1) and (top - A + 1) or B
-        if cnt <= 0 then return end
+        if cnt <= 0 then
+          if ${v.tclear} then ${v.tclear}(R); proto._p = R end
+          return
+        end
         return ${v.tunpack}(R, A, A + cnt - 1)
       `,
     },
@@ -235,16 +169,22 @@ export function buildLuauVmWrapper(encryptedB64, buildLayout, options = {}) {
       code: op.CLOSURE,
       body: `
         local subProto = protos[B]
-        local childUpvals = ${v.tcreate}(#subProto.uv)
-        for i = 1, #subProto.uv do
-          local desc = subProto.uv[i]
-          if desc[1] == 1 then
-            childUpvals[i] = R[desc[2]]
-          else
-            childUpvals[i] = upvals[desc[2]]
+        local uvDesc = subProto.uv
+        local uvLen = #uvDesc
+        if uvLen == 0 then
+          R[A] = ${v.wrapProto}(subProto, nil)
+        else
+          local childUpvals = ${v.tcreate}(uvLen)
+          for i = 1, uvLen do
+            local desc = uvDesc[i]
+            if desc[1] == 1 then
+              childUpvals[i] = R[desc[2]]
+            else
+              childUpvals[i] = upvals[desc[2]]
+            end
           end
+          R[A] = ${v.wrapProto}(subProto, childUpvals)
         end
-        R[A] = ${v.wrapProto}(subProto, childUpvals)
       `,
     },
     {
@@ -282,9 +222,14 @@ export function buildLuauVmWrapper(encryptedB64, buildLayout, options = {}) {
       code: op.FORGPREP,
       body: `
         if type(R[A]) == "table" then
-          R[A + 1] = R[A]
-          R[A] = next
-          R[A + 2] = nil
+          local mt = getmetatable(R[A])
+          if type(mt) == "table" and mt.__iter then
+            R[A], R[A + 1], R[A + 2] = mt.__iter(R[A])
+          else
+            R[A + 1] = R[A]
+            R[A] = next
+            R[A + 2] = nil
+          end
         end
         pc = B
       `,
@@ -292,23 +237,33 @@ export function buildLuauVmWrapper(encryptedB64, buildLayout, options = {}) {
     {
       code: op.FORGLOOP,
       body: `
-        local res = table.pack(R[A](R[A + 1], R[A + 2]))
-        if res[1] ~= nil then
-          R[A + 2] = res[1]
-          for i = 1, C do
-            local boxOrSlot = R[A + 2 + i]
-            if type(boxOrSlot) == "table" and getmetatable(boxOrSlot) == nil and #boxOrSlot <= 1 then
-              -- handled by loop body binding
-            end
-            R[A + 2 + i] = res[i]
+        if C == 2 then
+          local k, val = R[A](R[A + 1], R[A + 2])
+          if k ~= nil then
+            R[A + 2] = k
+            R[A + 3] = k
+            R[A + 4] = val
+            pc = B
           end
-          pc = B
+        elseif C == 1 then
+          local k = R[A](R[A + 1], R[A + 2])
+          if k ~= nil then
+            R[A + 2] = k
+            R[A + 3] = k
+            pc = B
+          end
+        else
+          local res = ${v.tpack}(R[A](R[A + 1], R[A + 2]))
+          if res[1] ~= nil then
+            R[A + 2] = res[1]
+            for i = 1, C do R[A + 2 + i] = res[i] end
+            pc = B
+          end
         end
       `,
     },
   ];
 
-  // Shuffle dispatch tree into binary search tree so LLM can't read a linear ladder
   handlers.sort((a, b) => a.code - b.code);
 
   function buildDispatchTree(slice) {
@@ -324,36 +279,28 @@ export function buildLuauVmWrapper(encryptedB64, buildLayout, options = {}) {
 
   const dispatchCode = buildDispatchTree(handlers);
 
-  // Optional anti-tamper integrity check
-  const antiTamperSnippet = options.antiTamper
-    ? `
-    if debug and debug.info then
-      local s = debug.info(1, "s")
-      if type(s) == "string" and #s > 4096 then
-        while true do end
-      end
-    end
-  `
-    : '';
+  const PAYLOAD_TOKEN = '__LUAUSHIELD_PAYLOAD_TOKEN__';
+  const ALPHA_TOKEN = '__LUAUSHIELD_ALPHA_TOKEN__';
 
   const vmSource = `
 return (function(...)
-  ${antiTamperSnippet}
   local ${v.bxor} = bit32.bxor
   local ${v.band} = bit32.band
   local ${v.rshift} = bit32.rshift
   local ${v.lshift} = bit32.lshift
   local ${v.schar} = string.char
   local ${v.sbyte} = string.byte
-  local ${v.ssub} = string.sub
   local ${v.tunpack} = table.unpack or unpack
+  local ${v.tpack} = table.pack
   local ${v.tcreate} = table.create
+  local ${v.tclear} = table.clear
+  local ${v.tconcat} = table.concat
   local ${v.mfloor} = math.floor
   local ${v.mldexp} = math.ldexp
-  local ${v.env} = (getfenv and getfenv(0)) or _ENV
+  local ${v.env} = (getfenv and getfenv(1)) or _ENV
 
-  local ${v.payload} = "${encryptedB64}"
-  local ${v.b64Alpha} = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+  local ${v.payload} = "${PAYLOAD_TOKEN}"
+  local ${v.b64Alpha} = "${ALPHA_TOKEN}"
   local ${v.b64Map} = {}
   for i = 1, 64 do
     ${v.b64Map}[${v.sbyte}(${v.b64Alpha}, i)] = i - 1
@@ -479,19 +426,21 @@ return (function(...)
             parts[#parts + 1] = ${v.schar}(${v.tunpack}(buf, 1, chunk))
             rem = rem - chunk
           end
-          K[i] = table.concat(parts)
+          K[i] = ${v.tconcat}(parts)
         end
       end
     end
 
     local codeCount = ${v.readVarUint}()
-    local code = ${v.tcreate}(codeCount)
+    local cOp = ${v.tcreate}(codeCount)
+    local cA = ${v.tcreate}(codeCount)
+    local cB = ${v.tcreate}(codeCount)
+    local cC = ${v.tcreate}(codeCount)
     for i = 1, codeCount do
-      local op = ${v.bxor}(${v.readByte}(), ${v.dispMask})
-      local a = ${v.readVarInt}()
-      local b = ${v.readVarInt}()
-      local c = ${v.readVarInt}()
-      code[i] = { op, a, b, c }
+      cOp[i] = ${v.bxor}(${v.readByte}(), ${v.dispMask})
+      cA[i] = ${v.readVarInt}()
+      cB[i] = ${v.readVarInt}()
+      cC[i] = ${v.readVarInt}()
     end
 
     local uvCount = ${v.readVarUint}()
@@ -511,7 +460,10 @@ return (function(...)
       isVararg = isVararg,
       maxReg = maxReg,
       K = K,
-      code = code,
+      cOp = cOp,
+      cA = cA,
+      cB = cB,
+      cC = cC,
       uv = uv,
       protos = protos,
     }
@@ -519,45 +471,70 @@ return (function(...)
 
   local function ${v.wrapProto}(proto, upvals)
     local K = proto.K
-    local code = proto.code
+    local cOp = proto.cOp
+    local cA = proto.cA
+    local cB = proto.cB
+    local cC = proto.cC
     local protos = proto.protos
     local numParams = proto.numParams
+    local isVararg = proto.isVararg
     local maxReg = proto.maxReg
 
     return function(...)
-      local args = table.pack(...)
-      local R = ${v.tcreate}(maxReg + 8)
-      for i = 1, numParams do
-        R[i] = args[i]
+      local R = proto._p
+      if R then
+        proto._p = nil
+      else
+        R = ${v.tcreate}(maxReg + 16)
       end
-      local varargCount = args.n - numParams
-      if varargCount < 0 then varargCount = 0 end
-      local varargs = {}
-      for i = 1, varargCount do
-        varargs[i] = args[numParams + i]
+
+      local varargs
+      local varargCount = 0
+      if not isVararg then
+        if numParams == 1 then
+          R[1] = ...
+        elseif numParams == 2 then
+          R[1], R[2] = ...
+        elseif numParams == 3 then
+          R[1], R[2], R[3] = ...
+        elseif numParams == 4 then
+          R[1], R[2], R[3], R[4] = ...
+        elseif numParams > 4 then
+          local args = ${v.tpack}(...)
+          for i = 1, numParams do R[i] = args[i] end
+        end
+      else
+        local args = ${v.tpack}(...)
+        for i = 1, numParams do R[i] = args[i] end
+        varargCount = args.n - numParams
+        if varargCount < 0 then varargCount = 0 end
+        varargs = ${v.tcreate}(varargCount)
+        for i = 1, varargCount do
+          varargs[i] = args[numParams + i]
+        end
       end
 
       local pc = 1
       local top = maxReg
       while true do
-        local inst = code[pc]
+        local opcode = cOp[pc]
+        local A = cA[pc]
+        local B = cB[pc]
+        local C = cC[pc]
         pc = pc + 1
-        local opcode = inst[1]
-        local A = inst[2]
-        local B = inst[3]
-        local C = inst[4]
         ${dispatchCode}
       end
     end
   end
 
   local ${v.mainProto} = ${v.readProto}()
-  return ${v.wrapProto}(${v.mainProto}, {})(...)
+  return ${v.wrapProto}(${v.mainProto}, nil)(...)
 end)(...)
 `.trim();
 
+  let output = vmSource;
   if (options.minify !== false) {
-    return vmSource
+    output = output
       .replace(/--[^\n]*/g, '')
       .replace(/\s+/g, ' ')
       .replace(/\s*([=+\-*/%^#<>~(){}\[\],;:])\s*/g, '$1')
@@ -566,5 +543,8 @@ end)(...)
       .trim();
   }
 
-  return vmSource;
+  // Inject Base64 payload & alphabet AFTER minification so regex never corrupts them
+  return output
+    .replace(PAYLOAD_TOKEN, () => encryptedB64)
+    .replace(ALPHA_TOKEN, () => 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/');
 }
