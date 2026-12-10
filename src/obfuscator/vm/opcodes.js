@@ -1,5 +1,27 @@
 import crypto from 'node:crypto';
 
+export const BUILTIN_GLOBAL_OPS = Object.freeze({
+  game: 'LOAD_GAME',
+  workspace: 'LOAD_WS',
+  Instance: 'LOAD_INST',
+  Vector3: 'LOAD_V3',
+  CFrame: 'LOAD_CF',
+  Enum: 'LOAD_ENUM',
+  task: 'LOAD_TASK',
+  math: 'LOAD_MATH',
+  bit32: 'LOAD_BIT32',
+  table: 'LOAD_TBL',
+});
+
+export const SUPER_OP_NAMES = Object.freeze([
+  'FUSE_LOADK2',
+  'FUSE_MOVE2',
+  'FUSE_GETF2',
+  'FUSE_GETGF_GETF',
+  'FUSE_SETFK2',
+  'FUSE_GETF_SETF',
+]);
+
 export const OP_NAMES = [
   'LOADK',
   'LOADNIL',
@@ -60,7 +82,9 @@ export const OP_NAMES = [
   'EQKJMPF',
   'NEQKJMPF',
   'CALL',
+  'CALL0',
   'CALL1',
+  'CALL2',
   'CALLUV1',
   'CALLUV1B',
   'CALLG1',
@@ -71,6 +95,29 @@ export const OP_NAMES = [
   'FORLOOP',
   'FORGPREP',
   'FORGLOOP',
+  // Direct Roblox/Luau builtin loaders (hides global names from constant pool)
+  'LOAD_GAME',
+  'LOAD_WS',
+  'LOAD_INST',
+  'LOAD_V3',
+  'LOAD_CF',
+  'LOAD_ENUM',
+  'LOAD_TASK',
+  'LOAD_MATH',
+  'LOAD_BIT32',
+  'LOAD_TBL',
+  // Self-modifying bytecode, dynamic key stepping & multi-VM bank switching
+  'NOP',
+  'KEY_STEP',
+  'DECRYPT_BLK',
+  'VM_SWITCH',
+  // Fused superinstructions (2 instructions executed in 1 dispatch)
+  'FUSE_LOADK2',
+  'FUSE_MOVE2',
+  'FUSE_GETF2',
+  'FUSE_GETGF_GETF',
+  'FUSE_SETFK2',
+  'FUSE_GETF_SETF',
 ];
 
 const POLY_OPS_NORMAL = ['LOADK', 'MOVE', 'CALL', 'JMP', 'GETGFIELD', 'SETFIELDK'];
@@ -79,7 +126,7 @@ const POLY_OPS_HEAVY = [
   'LOADK', 'MOVE', 'GETGLOBAL', 'GETFIELD', 'SETFIELD',
   'SELF', 'GETGFIELD', 'GETGSELF', 'SETFIELDK', 'CALLG1',
   'ADD', 'SUB', 'MUL', 'ADDK', 'MULK',
-  'JMP', 'JMPF', 'CALL', 'RETURN',
+  'JMP', 'JMPF', 'CALL', 'RETURN', 'DECRYPT_BLK',
 ];
 
 const POLY_OPS_MAX = [
@@ -89,11 +136,13 @@ const POLY_OPS_MAX = [
   'ADD', 'SUB', 'MUL', 'DIV', 'MOD', 'ADDK', 'SUBK', 'MULK',
   'CONCAT', 'EQ', 'NEQ', 'LT', 'LE', 'JMP', 'JMPF', 'JMPT',
   'EQKJMPF', 'NEQKJMPF', 'CALL', 'CALL1', 'CALLUV1', 'RETURN',
+  'DECRYPT_BLK', 'VM_SWITCH',
 ];
 
 export const VM_DENSITY_PROFILES = Object.freeze({
   normal: Object.freeze({
     id: 'normal',
+    vmBanks: 2,
     polyOps: POLY_OPS_NORMAL,
     polyVariants: 2,
     hotLoopPolyLimit: 1,
@@ -111,25 +160,30 @@ export const VM_DENSITY_PROFILES = Object.freeze({
     rootMinConsts: 16,
     rootExtraConsts: [3, 6],
     childExtraConsts: [2, 4],
-    payloadTargetChunks: 28,
+    payloadTargetChunks: 24,
     decoyPayloadChunks: 4,
-    decoyCffStates: 2,
-    decoyPivots: 12,
+    decoyCffStates: 3,
     shuffleBlocks: true,
+    enableBlockEncrypt: true,
+    minBlockEncryptLen: 3,
+    keyStepCount: 1,
+    enableSuperinst: true,
+    enableMacroCompress: true,
     compoundNumbers: false,
   }),
   heavy: Object.freeze({
     id: 'heavy',
+    vmBanks: 2,
     polyOps: POLY_OPS_HEAVY,
     polyVariants: 2,
     hotLoopPolyLimit: 1,
-    decoyOpCount: 18,
+    decoyOpCount: 16,
     preFakeProtos: [2, 3],
     postFakeProtos: [1, 2],
     fakeProtoMaxDepth: 1,
     fakeProtoInstRange: [16, 30],
     fakeProtoConstRange: [8, 16],
-    childFakeProtoChance: 0,
+    childFakeProtoChance: 15,
     maxOpaqueBlocks: 5,
     opaqueJunkRange: [10, 18],
     rootDeadTailRange: [26, 40],
@@ -137,19 +191,24 @@ export const VM_DENSITY_PROFILES = Object.freeze({
     rootMinConsts: 26,
     rootExtraConsts: [6, 12],
     childExtraConsts: [4, 8],
-    payloadTargetChunks: 44,
+    payloadTargetChunks: 40,
     decoyPayloadChunks: 8,
-    decoyCffStates: 4,
-    decoyPivots: 20,
+    decoyCffStates: 5,
     shuffleBlocks: true,
+    enableBlockEncrypt: true,
+    minBlockEncryptLen: 2,
+    keyStepCount: 2,
+    enableSuperinst: true,
+    enableMacroCompress: true,
     compoundNumbers: false,
   }),
   max: Object.freeze({
     id: 'max',
+    vmBanks: 3,
     polyOps: POLY_OPS_MAX,
-    polyVariants: 3,
+    polyVariants: 2,
     hotLoopPolyLimit: 2,
-    decoyOpCount: 32,
+    decoyOpCount: 24,
     preFakeProtos: [4, 6],
     postFakeProtos: [3, 4],
     fakeProtoMaxDepth: 2,
@@ -163,11 +222,15 @@ export const VM_DENSITY_PROFILES = Object.freeze({
     rootMinConsts: 50,
     rootExtraConsts: [14, 24],
     childExtraConsts: [10, 16],
-    payloadTargetChunks: 75,
+    payloadTargetChunks: 68,
     decoyPayloadChunks: 16,
-    decoyCffStates: 6,
-    decoyPivots: 32,
+    decoyCffStates: 7,
     shuffleBlocks: true,
+    enableBlockEncrypt: true,
+    minBlockEncryptLen: 2,
+    keyStepCount: 3,
+    enableSuperinst: true,
+    enableMacroCompress: true,
     compoundNumbers: true,
   }),
 });
@@ -182,9 +245,12 @@ export function normalizeVmDensity(raw) {
   return 'heavy';
 }
 
-// 85 Lua-double-quote-safe printable ASCII characters (no ", ', \, [, ], `)
+// 85 Lua-double-quote-safe printable ASCII characters (excludes ", \, [, ], ', `, {, |, }, space)
 const STD_B85 =
   '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz!#$%&()*+,-./:;<=>?@^_~';
+
+// 6 disjoint printable ASCII tokens for dictionary/macro compression over Base85
+export const MACRO_TOKENS = Object.freeze([' ', "'", '`', '{', '|', '}']);
 
 function shuffleArray(arr) {
   const copy = [...arr];
@@ -195,11 +261,35 @@ function shuffleArray(arr) {
   return copy;
 }
 
-export function createBuildLayout(rawDensity = 'heavy') {
-  const density = normalizeVmDensity(rawDensity);
-  const profile = VM_DENSITY_PROFILES[density];
-  const polySet = new Set(profile.polyOps);
+/**
+ * 29-bit xorshift PRNG (bit-for-bit identical in JS and Luau bit32).
+ */
+export function xorshift29(k) {
+  let x = k & 0x1fffffff;
+  x = (x ^ ((x << 13) >>> 0)) & 0x1fffffff;
+  x = (x ^ (x >>> 13)) & 0x1fffffff;
+  x = (x ^ ((x << 14) >>> 0)) & 0x1fffffff;
+  return x >>> 0;
+}
 
+/**
+ * Deterministic 29-bit initial execution key per prototype (exact 53-bit double math).
+ */
+export function initProtoVk(vKey, protoKey, vkInitMul) {
+  const prod = (protoKey * vkInitMul) % 536870912;
+  return ((vKey ^ prod) & 0x1fffffff) >>> 0;
+}
+
+/**
+ * Deterministic 29-bit key evolution step (executed by KEY_STEP opcode).
+ */
+export function stepVk(vk, salt, vkStepMul, vkStepAdd, vkStepShift) {
+  const next = (vk * vkStepMul + vkStepAdd + salt) % 536870912;
+  return ((next ^ (next >>> vkStepShift)) & 0x1fffffff) >>> 0;
+}
+
+function buildVmBank(bankIndex, stateId, profile, polySet) {
+  const superSet = new Set(SUPER_OP_NAMES);
   const allSlots = [];
   const opAliases = {};
   const decoySlots = [];
@@ -215,6 +305,7 @@ export function createBuildLayout(rawDensity = 'heavy') {
       id: -1,
       weight: 0,
       perm: shuffleArray([0, 1, 2]),
+      perm2: superSet.has(name) ? shuffleArray([0, 1, 2]) : null,
     });
     opAliases[name].push(baseIdx);
 
@@ -229,6 +320,7 @@ export function createBuildLayout(rawDensity = 'heavy') {
           id: -1,
           weight: 0,
           perm: shuffleArray([0, 1, 2]),
+          perm2: superSet.has(name) ? shuffleArray([0, 1, 2]) : null,
         });
         opAliases[name].push(idx);
       }
@@ -245,6 +337,7 @@ export function createBuildLayout(rawDensity = 'heavy') {
       id: -1,
       weight: 0,
       perm: shuffleArray([0, 1, 2]),
+      perm2: null,
     });
     decoySlots.push(idx);
   }
@@ -258,6 +351,43 @@ export function createBuildLayout(rawDensity = 'heavy') {
     const limit = inHotLoop ? Math.min(list.length, profile.hotLoopPolyLimit) : list.length;
     return limit === 1 ? list[0] : list[crypto.randomInt(0, limit)];
   }
+
+  // colPerm[0] = index in [c0,c1,c2,c3] holding opcode; colPerm[1..3] = phys operand arrays
+  const colPerm = shuffleArray([0, 1, 2, 3]);
+
+  return {
+    bankIndex,
+    stateId,
+    colPerm,
+    allSlots,
+    opAliases,
+    decoySlots,
+    pickSlot,
+    hotSplit: null,
+    nopOpId: 0,
+  };
+}
+
+export function createBuildLayout(rawDensity = 'heavy') {
+  const density = normalizeVmDensity(rawDensity);
+  const profile = VM_DENSITY_PROFILES[density];
+  const polySet = new Set(profile.polyOps);
+
+  const bankStateIds = [];
+  while (bankStateIds.length < profile.vmBanks) {
+    const cand = crypto.randomInt(107, 983);
+    if (!bankStateIds.includes(cand)) bankStateIds.push(cand);
+  }
+
+  const vmBanks = bankStateIds.map((stId, idx) => buildVmBank(idx, stId, profile, polySet));
+
+  // Ensure each bank uses a distinct opcode column where possible (up to 4 columns)
+  const opCols = shuffleArray([0, 1, 2, 3]);
+  vmBanks.forEach((bank, idx) => {
+    const opCol = opCols[idx % 4];
+    const rest = shuffleArray([0, 1, 2, 3].filter((c) => c !== opCol));
+    bank.colPerm = [opCol, rest[0], rest[1], rest[2]];
+  });
 
   const b85Alphabet = shuffleArray(STD_B85.split('')).join('');
   const alphaXorKey = crypto.randomInt(19, 241);
@@ -274,7 +404,7 @@ export function createBuildLayout(rawDensity = 'heavy') {
     str: tagPool[4],
   };
 
-  const headerOrder = shuffleArray(['numParams', 'isVararg', 'maxReg', 'protoKey']);
+  const headerOrder = shuffleArray(['numParams', 'isVararg', 'maxReg', 'protoKey', 'entryVm']);
   const sectionOrder = shuffleArray(['consts', 'code', 'upvalues', 'protos']);
 
   const slotNames = [
@@ -283,13 +413,14 @@ export function createBuildLayout(rawDensity = 'heavy') {
     'maxReg',
     'K',
     'KS',
-    'cOp',
-    'cA',
-    'cB',
-    'cC',
+    'c0',
+    'c1',
+    'c2',
+    'c3',
     'uv',
     'protos',
     'pKey',
+    'entryVm',
   ];
   const slotIndices = shuffleArray(slotNames.map((_, i) => i + 1));
   const protoSlots = {};
@@ -302,7 +433,7 @@ export function createBuildLayout(rawDensity = 'heavy') {
   const sboxMul = 4 * crypto.randomInt(25000, 240000) + 1;
   const sboxInc = 2 * crypto.randomInt(5000, 490000) + 1;
 
-  // 32-bit ARX + FNV-1a Integrity Mixer (arxMul <= 2^19 guarantees exact 53-bit double multiply in Luau)
+  // 32-bit ARX + FNV-1a Integrity Mixer (arxMul <= 2^19 guarantees exact 53-bit double multiply)
   const arxSeed = crypto.randomInt(0x1000000, 0x7fffffff);
   const arxMul = 2 * crypto.randomInt(32768, 262140) + 1;
   const arxAdd = crypto.randomInt(0x100000, 0x7fffffff);
@@ -310,6 +441,13 @@ export function createBuildLayout(rawDensity = 'heavy') {
   const arxShift2 = crypto.randomInt(7, 18);
   const arxFinalWord = crypto.randomInt(0x100000, 0x7fffffff);
   const arxFallback = crypto.randomInt(0x100000, 0x7fffffff);
+
+  // 29-bit Execution-Path Dynamic Key (vk) parameters (exact 53-bit Luau double)
+  const vKey = crypto.randomInt(0x100000, 0x1fffffff);
+  const vkInitMul = 2 * crypto.randomInt(32768, 524280) + 1;
+  const vkStepMul = 2 * crypto.randomInt(32768, 524280) + 1;
+  const vkStepAdd = crypto.randomInt(0x10000, 0x1fffffff);
+  const vkStepShift = crypto.randomInt(7, 17);
 
   const hookA = crypto.randomInt(1000, 65000);
   const hookB = crypto.randomInt(1000, 65000);
@@ -319,13 +457,16 @@ export function createBuildLayout(rawDensity = 'heavy') {
   return {
     density,
     profile,
-    allSlots,
-    opAliases,
-    decoySlots,
-    pickSlot,
-    hotSplit: null,
+    vmBanks,
+    // Backward-compatible aliases pointing to Bank 0
+    allSlots: vmBanks[0].allSlots,
+    opAliases: vmBanks[0].opAliases,
+    decoySlots: vmBanks[0].decoySlots,
+    pickSlot: vmBanks[0].pickSlot,
     b85Alphabet,
     alphaXorKey,
+    macroTokens: MACRO_TOKENS,
+    macroDict: {},
     rc4Key,
     rc4KeyXor,
     tags,
@@ -342,6 +483,12 @@ export function createBuildLayout(rawDensity = 'heavy') {
     arxShift2,
     arxFinalWord,
     arxFallback,
+    vKey,
+    storedVKey: 0,
+    vkInitMul,
+    vkStepMul,
+    vkStepAdd,
+    vkStepShift,
     hookA,
     hookB,
     hookExp: hookA ^ hookB,
@@ -354,57 +501,75 @@ export function createBuildLayout(rawDensity = 'heavy') {
     storedDispMask: 0,
     argKey: crypto.randomInt(17, 243),
     storedArgKey: 0,
-    opStep: 2 * crypto.randomInt(3, 121) + 1,
+    colOff: [
+      crypto.randomInt(-3000, 3000),
+      crypto.randomInt(-3000, 3000),
+      crypto.randomInt(-3000, 3000),
+      crypto.randomInt(-3000, 3000),
+    ],
+    colSign: [1, -1, 1, -1],
     argStep: crypto.randomInt(5, 113),
-    aOff: crypto.randomInt(-3000, 3000),
-    bOff: crypto.randomInt(-3000, 3000),
-    cOff: crypto.randomInt(-3000, 3000),
     strKey: crypto.randomInt(19, 239),
     storedStrKey: 0,
     strIdxStep: 2 * crypto.randomInt(3, 117) + 1,
     strPosStep: 2 * crypto.randomInt(3, 117) + 1,
-    pivotMask: 0,
-    pivotStep: 2 * crypto.randomInt(5, 127) + 1,
   };
 }
 
 /**
- * Assigns final opcode IDs after compilation so hot loop opcodes sit in a shallow
- * frequency-weighted subtree (2-4 ifs) while decoys/rare ops sit deeper.
+ * Assigns final opcode IDs independently per VM bank (with frequency-weighted hot/cold split)
+ * and patches every instruction's final numeric opcode + bank switch state IDs.
  */
 export function finalizeOpcodeLayout(buildLayout, mainProto) {
-  const { allSlots } = buildLayout;
-  const shuffled = shuffleArray(allSlots);
+  const { vmBanks } = buildLayout;
 
-  const hotCandidates = shuffled
-    .filter((s) => s.kind === 'real' && s.weight >= 16)
-    .sort((a, b) => b.weight - a.weight);
+  for (const bank of vmBanks) {
+    const shuffled = shuffleArray(bank.allSlots);
 
-  const hotCount = Math.min(hotCandidates.length, 18);
-  const hotSet = new Set(hotCandidates.slice(0, hotCount));
+    const hotCandidates = shuffled
+      .filter((s) => s.kind === 'real' && s.weight >= 16)
+      .sort((a, b) => b.weight - a.weight);
 
-  const hotTier = shuffleArray(Array.from(hotSet));
-  const coldTier = shuffleArray(shuffled.filter((s) => !hotSet.has(s)));
+    const hotCount = Math.min(hotCandidates.length, 18);
+    const hotSet = new Set(hotCandidates.slice(0, hotCount));
 
-  const hotAtLow = crypto.randomInt(0, 2) === 0;
-  const ordered = hotAtLow ? [...hotTier, ...coldTier] : [...coldTier, ...hotTier];
+    const hotTier = shuffleArray(Array.from(hotSet));
+    const coldTier = shuffleArray(shuffled.filter((s) => !hotSet.has(s)));
 
-  ordered.forEach((slot, idx) => {
-    slot.id = idx;
-  });
+    const hotAtLow = crypto.randomInt(0, 2) === 0;
+    const ordered = hotAtLow ? [...hotTier, ...coldTier] : [...coldTier, ...hotTier];
 
-  if (hotTier.length > 0 && coldTier.length > 0) {
-    buildLayout.hotSplit = {
-      hotAtLow,
-      pivot: hotAtLow ? hotTier.length : coldTier.length,
-    };
-  } else {
-    buildLayout.hotSplit = null;
+    ordered.forEach((slot, idx) => {
+      slot.id = idx;
+    });
+
+    if (hotTier.length > 0 && coldTier.length > 0) {
+      bank.hotSplit = {
+        hotAtLow,
+        pivot: hotAtLow ? hotTier.length : coldTier.length,
+      };
+    } else {
+      bank.hotSplit = null;
+    }
+
+    bank.nopOpId = bank.allSlots[bank.opAliases.NOP[0]].id;
   }
 
   function patchProtoOps(proto) {
+    const entryIdx = proto.entryVmIdx ?? 0;
+    proto.entryVmState = vmBanks[entryIdx].stateId;
+
     for (const inst of proto.code) {
-      inst.op = allSlots[inst.slot].id;
+      const bank = vmBanks[inst.vmIdx ?? 0];
+      if (inst.isFusedTail) {
+        const dSlot = bank.decoySlots[crypto.randomInt(0, bank.decoySlots.length)];
+        inst.op = bank.allSlots[dSlot].id;
+      } else {
+        inst.op = bank.allSlots[inst.slot].id;
+      }
+      if (inst.opName === 'VM_SWITCH' && typeof inst.targetVmIdx === 'number') {
+        inst.a = vmBanks[inst.targetVmIdx].stateId;
+      }
     }
     for (const child of proto.protos) {
       patchProtoOps(child);
