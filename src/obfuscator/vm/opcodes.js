@@ -114,6 +114,8 @@ export const VM_DENSITY_PROFILES = Object.freeze({
     payloadTargetChunks: 28,
     decoyPayloadChunks: 4,
     decoyCffStates: 2,
+    decoyPivots: 12,
+    shuffleBlocks: true,
     compoundNumbers: false,
   }),
   heavy: Object.freeze({
@@ -137,7 +139,9 @@ export const VM_DENSITY_PROFILES = Object.freeze({
     childExtraConsts: [4, 8],
     payloadTargetChunks: 44,
     decoyPayloadChunks: 8,
-    decoyCffStates: 3,
+    decoyCffStates: 4,
+    decoyPivots: 20,
+    shuffleBlocks: true,
     compoundNumbers: false,
   }),
   max: Object.freeze({
@@ -161,7 +165,9 @@ export const VM_DENSITY_PROFILES = Object.freeze({
     childExtraConsts: [10, 16],
     payloadTargetChunks: 75,
     decoyPayloadChunks: 16,
-    decoyCffStates: 5,
+    decoyCffStates: 6,
+    decoyPivots: 32,
+    shuffleBlocks: true,
     compoundNumbers: true,
   }),
 });
@@ -176,8 +182,9 @@ export function normalizeVmDensity(raw) {
   return 'heavy';
 }
 
-const STD_B64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
-const PAD_CANDIDATES = '!#$%&*-.?@^_~';
+// 85 Lua-double-quote-safe printable ASCII characters (no ", ', \, [, ], `)
+const STD_B85 =
+  '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz!#$%&()*+,-./:;<=>?@^_~';
 
 function shuffleArray(arr) {
   const copy = [...arr];
@@ -252,8 +259,7 @@ export function createBuildLayout(rawDensity = 'heavy') {
     return limit === 1 ? list[0] : list[crypto.randomInt(0, limit)];
   }
 
-  const b64Alphabet = shuffleArray(STD_B64.split('')).join('');
-  const b64Pad = PAD_CANDIDATES[crypto.randomInt(0, PAD_CANDIDATES.length)];
+  const b85Alphabet = shuffleArray(STD_B85.split('')).join('');
   const alphaXorKey = crypto.randomInt(19, 241);
 
   const rc4Key = Array.from({ length: 16 }, () => crypto.randomInt(1, 255));
@@ -296,8 +302,19 @@ export function createBuildLayout(rawDensity = 'heavy') {
   const sboxMul = 4 * crypto.randomInt(25000, 240000) + 1;
   const sboxInc = 2 * crypto.randomInt(5000, 490000) + 1;
 
+  // 32-bit ARX + FNV-1a Integrity Mixer (arxMul <= 2^19 guarantees exact 53-bit double multiply in Luau)
+  const arxSeed = crypto.randomInt(0x1000000, 0x7fffffff);
+  const arxMul = 2 * crypto.randomInt(32768, 262140) + 1;
+  const arxAdd = crypto.randomInt(0x100000, 0x7fffffff);
+  const arxRot1 = crypto.randomInt(5, 20);
+  const arxShift2 = crypto.randomInt(7, 18);
+  const arxFinalWord = crypto.randomInt(0x100000, 0x7fffffff);
+  const arxFallback = crypto.randomInt(0x100000, 0x7fffffff);
+
   const hookA = crypto.randomInt(1000, 65000);
   const hookB = crypto.randomInt(1000, 65000);
+  const hookToken = crypto.randomInt(0x100000, 0x7fffffff);
+  const hookBadDelta = crypto.randomInt(0x1000, 0x7fffffff);
 
   return {
     density,
@@ -307,8 +324,7 @@ export function createBuildLayout(rawDensity = 'heavy') {
     decoySlots,
     pickSlot,
     hotSplit: null,
-    b64Alphabet,
-    b64Pad,
+    b85Alphabet,
     alphaXorKey,
     rc4Key,
     rc4KeyXor,
@@ -319,9 +335,18 @@ export function createBuildLayout(rawDensity = 'heavy') {
     sboxSeed,
     sboxMul,
     sboxInc,
+    arxSeed,
+    arxMul,
+    arxAdd,
+    arxRot1,
+    arxShift2,
+    arxFinalWord,
+    arxFallback,
     hookA,
     hookB,
     hookExp: hookA ^ hookB,
+    hookToken,
+    hookBadDelta,
     xorKey: crypto.randomInt(17, 251),
     iv: crypto.randomInt(11, 245),
     stepMul: 2 * crypto.randomInt(3, 120) + 1,
@@ -338,6 +363,8 @@ export function createBuildLayout(rawDensity = 'heavy') {
     storedStrKey: 0,
     strIdxStep: 2 * crypto.randomInt(3, 117) + 1,
     strPosStep: 2 * crypto.randomInt(3, 117) + 1,
+    pivotMask: 0,
+    pivotStep: 2 * crypto.randomInt(5, 127) + 1,
   };
 }
 
