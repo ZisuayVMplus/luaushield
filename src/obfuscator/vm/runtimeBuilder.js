@@ -21,9 +21,6 @@ function createIdentGenerator() {
 
 function createNumObfuscator(compound) {
   return function obfNum(n) {
-    if (typeof n !== 'number' || Number.isNaN(n)) {
-      throw new Error(`obfNum expected a valid number, got: ${n}`);
-    }
     if (compound) {
       const k1 = crypto.randomInt(800, 42000);
       const k2 = crypto.randomInt(800, 42000);
@@ -83,38 +80,19 @@ function shuffleArray(arr) {
   return copy;
 }
 
-function escapeLuaString(str) {
-  return str
-    .replace(/\\/g, '\\\\')
-    .replace(/"/g, '\\"')
-    .replace(/\n/g, '\\n')
-    .replace(/\r/g, '\\r');
-}
-
 export function buildLuauVmWrapper(encryptedB64, buildLayout, options = {}) {
   const id = createIdentGenerator();
   const S = buildLayout.protoSlots;
-  const profile = buildLayout.profile || {};
-  const obfNum = createNumObfuscator(Boolean(profile.compoundNumbers));
+  const profile = buildLayout.profile;
+  const obfNum = createNumObfuscator(profile.compoundNumbers);
 
-  // Resolve protoSlots safely (supports common naming variants from opcodes.js)
-  const slotK = S.K ?? S.consts;
-  const slotOp = S.cOp ?? S.op ?? S.ops;
-  const slotA = S.cA ?? S.a;
-  const slotB = S.cB ?? S.b;
-  const slotC = S.cC ?? S.c;
-  const slotProtos = S.protos;
-  const slotUpvals = S.upvalues ?? S.upvals ?? S.upvalDescs;
-  const slotNumParams = S.numParams;
-  const slotIsVararg = S.isVararg;
-  const slotMaxReg = S.maxReg;
-
-  // Core stdlib + loader container (strictly < 35 locals per function)
+  // Core stdlib + loader container (strictly < 40 locals in outer scope)
   const v = {
     bxor: id(), band: id(), rshift: id(), lshift: id(),
     schar: id(), sbyte: id(), tunpack: id(), tpack: id(),
     tcreate: id(), tclear: id(), tconcat: id(), mfloor: id(),
-    mldexp: id(), env: id(),
+    mldexp: id(), tonum: id(), tostr: id(), type: id(),
+    getmt: id(), next: id(), env: id(),
     M: id(), st: id(), li: id(), lj: id(),
     lt1: id(), lt2: id(), lt3: id(), lt4: id(), lt5: id(),
     decodeB64: id(), readByte: id(), readVarUint: id(),
@@ -134,7 +112,7 @@ export function buildLuauVmWrapper(encryptedB64, buildLayout, options = {}) {
   const M_SBOX = 10;
   const M_RC4 = 11;
 
-  // VM runner locals (reused across ALL 60-135+ dispatch handlers -> ZERO locals inside dispatch tree!)
+  // VM runner locals (reused across ALL dispatch handlers -> ZERO locals inside dispatch tree!)
   const L = {
     proto: id(), upvals: id(), K: id(), cOp: id(), cA: id(), cB: id(), cC: id(),
     protos: id(), numParams: id(), isVararg: id(), maxReg: id(),
@@ -190,6 +168,7 @@ export function buildLuauVmWrapper(encryptedB64, buildLayout, options = {}) {
         return `${L.R}[${L.B}][1] = ${L.R}[${L.A}]`;
       case 'GETUPVAL':
         if (ver === 1) return `${L.t1} = ${L.upvals}[${L.B}]; ${L.R}[${L.A}] = ${L.t1}`;
+        if (ver === 2) return `${L.t1} = ${L.B}; ${L.R}[${L.A}] = ${L.upvals}[${L.t1}]`;
         return `${L.R}[${L.A}] = ${L.upvals}[${L.B}]`;
       case 'GETUPVALB':
         return `${L.R}[${L.A}] = ${L.upvals}[${L.B}][1]`;
@@ -259,14 +238,17 @@ export function buildLuauVmWrapper(encryptedB64, buildLayout, options = {}) {
         return `${L.R}[${L.A}] = ${L.R}[${L.B}] .. ${L.R}[${L.C}]`;
       case 'ADDK':
         if (ver === 1) return `${L.t1} = ${L.K}[${L.C}]; ${L.R}[${L.A}] = ${L.R}[${L.B}] + ${L.t1}`;
+        if (ver === 2) return `${L.t1} = ${L.R}[${L.B}]; ${L.R}[${L.A}] = ${L.t1} + ${L.K}[${L.C}]`;
         return `${L.R}[${L.A}] = ${L.R}[${L.B}] + ${L.K}[${L.C}]`;
       case 'SUBK':
         if (ver === 1) return `${L.t1} = ${L.K}[${L.C}]; ${L.R}[${L.A}] = ${L.R}[${L.B}] - ${L.t1}`;
+        if (ver === 2) return `${L.t1} = ${L.R}[${L.B}]; ${L.R}[${L.A}] = ${L.t1} - ${L.K}[${L.C}]`;
         return `${L.R}[${L.A}] = ${L.R}[${L.B}] - ${L.K}[${L.C}]`;
       case 'RSUBK':
         return `${L.R}[${L.A}] = ${L.K}[${L.B}] - ${L.R}[${L.C}]`;
       case 'MULK':
         if (ver === 1) return `${L.t1} = ${L.K}[${L.C}]; ${L.R}[${L.A}] = ${L.R}[${L.B}] * ${L.t1}`;
+        if (ver === 2) return `${L.t1} = ${L.R}[${L.B}]; ${L.R}[${L.A}] = ${L.t1} * ${L.K}[${L.C}]`;
         return `${L.R}[${L.A}] = ${L.R}[${L.B}] * ${L.K}[${L.C}]`;
       case 'DIVK':
         return `${L.R}[${L.A}] = ${L.R}[${L.B}] / ${L.K}[${L.C}]`;
@@ -281,7 +263,7 @@ export function buildLuauVmWrapper(encryptedB64, buildLayout, options = {}) {
       case 'LEN':
         return `${L.R}[${L.A}] = #${L.R}[${L.B}]`;
       case 'TOSTR':
-        return `${L.R}[${L.A}] = tostring(${L.R}[${L.B}])`;
+        return `${L.R}[${L.A}] = ${v.tostr}(${L.R}[${L.B}])`;
       case 'EQ':
         if (ver === 1) return `${L.t1} = ${L.R}[${L.B}]; ${L.R}[${L.A}] = (${L.t1} == ${L.R}[${L.C}])`;
         if (ver === 2) return `${L.R}[${L.A}] = (${L.R}[${L.C}] == ${L.R}[${L.B}])`;
@@ -310,74 +292,109 @@ export function buildLuauVmWrapper(encryptedB64, buildLayout, options = {}) {
         if (ver === 1) return `if not ${L.R}[${L.A}] then else ${L.pc} = ${L.B} end`;
         if (ver === 2) return `${L.t1} = ${L.R}[${L.A}]; if ${L.t1} ~= nil and ${L.t1} ~= false then ${L.pc} = ${L.B} end`;
         return `if ${L.R}[${L.A}] then ${L.pc} = ${L.B} end`;
-      case 'FORPREP':
-        return `${L.R}[${L.A}] = ${L.R}[${L.A}] - ${L.R}[${L.A} + 2]; ${L.pc} = ${L.B}`;
-      case 'FORLOOP':
-        return `${L.t1} = ${L.R}[${L.A} + 2]; ${L.t2} = ${L.R}[${L.A}] + ${L.t1}; ${L.R}[${L.A}] = ${L.t2}; if (${L.t1} > 0 and ${L.t2} <= ${L.R}[${L.A} + 1]) or (${L.t1} <= 0 and ${L.t2} >= ${L.R}[${L.A} + 1]) then ${L.R}[${L.A} + 3] = ${L.t2}; ${L.pc} = ${L.B} end`;
-      case 'TFORLOOP':
-        return `${L.t1} = ${v.tpack}(${L.R}[${L.A}](${L.R}[${L.A} + 1], ${L.R}[${L.A} + 2])); for ${L.i} = 1, ${L.C} do ${L.R}[${L.A} + 2 + ${L.i}] = ${L.t1}[${L.i}] end; if ${L.R}[${L.A} + 3] ~= nil then ${L.R}[${L.A} + 2] = ${L.R}[${L.A} + 3]; ${L.pc} = ${L.B} end`;
+      case 'LTJMPF':
+        return `if not (${L.R}[${L.A}] < ${L.R}[${L.C}]) then ${L.pc} = ${L.B} end`;
+      case 'LEJMPF':
+        return `if not (${L.R}[${L.A}] <= ${L.R}[${L.C}]) then ${L.pc} = ${L.B} end`;
+      case 'EQJMPF':
+        return `if ${L.R}[${L.A}] ~= ${L.R}[${L.C}] then ${L.pc} = ${L.B} end`;
+      case 'NEQJMPF':
+        return `if ${L.R}[${L.A}] == ${L.R}[${L.C}] then ${L.pc} = ${L.B} end`;
+      case 'LTKJMPF':
+        return `if not (${L.R}[${L.A}] < ${L.K}[${L.C}]) then ${L.pc} = ${L.B} end`;
+      case 'LEKJMPF':
+        return `if not (${L.R}[${L.A}] <= ${L.K}[${L.C}]) then ${L.pc} = ${L.B} end`;
+      case 'GTKJMPF':
+        return `if not (${L.R}[${L.A}] > ${L.K}[${L.C}]) then ${L.pc} = ${L.B} end`;
+      case 'GEKJMPF':
+        return `if not (${L.R}[${L.A}] >= ${L.K}[${L.C}]) then ${L.pc} = ${L.B} end`;
+      case 'CALL1':
+        if (ver === 1) return `${L.t1} = ${L.R}[${L.B}]; ${L.R}[${L.A}] = ${L.t1}(${L.R}[${L.C}])`;
+        if (ver === 2) return `${L.t1} = ${L.R}[${L.C}]; ${L.R}[${L.A}] = ${L.R}[${L.B}](${L.t1})`;
+        return `${L.R}[${L.A}] = ${L.R}[${L.B}](${L.R}[${L.C}])`;
+      case 'CALLUV1':
+        if (ver === 1) return `${L.t1} = ${L.upvals}[${L.B}]; ${L.R}[${L.A}] = ${L.t1}(${L.R}[${L.C}])`;
+        if (ver === 2) return `${L.t1} = ${L.R}[${L.C}]; ${L.R}[${L.A}] = ${L.upvals}[${L.B}](${L.t1})`;
+        return `${L.R}[${L.A}] = ${L.upvals}[${L.B}](${L.R}[${L.C}])`;
+      case 'CALLUV1B':
+        return `${L.R}[${L.A}] = ${L.upvals}[${L.B}][1](${L.R}[${L.C}])`;
       case 'CALL':
         if (ver === 1) {
-          return `${L.t2} = (${L.B} == -1) and (${L.top} - ${L.A}) or ${L.B}; ${L.t4} = ${L.R}[${L.A}]; if ${L.t2} > 0 then ${L.t1} = ${v.tpack}(${L.t4}(${v.tunpack}(${L.R}, ${L.A} + 1, ${L.A} + ${L.t2}))) else ${L.t1} = ${v.tpack}(${L.t4}()) end; if ${L.C} == -1 then ${L.t3} = ${L.t1}.n; for ${L.i} = 1, ${L.t3} do ${L.R}[${L.A} + ${L.i} - 1] = ${L.t1}[${L.i}] end; ${L.top} = ${L.A} + ${L.t3} - 1 elseif ${L.C} > 0 then for ${L.i} = 1, ${L.C} do ${L.R}[${L.A} + ${L.i} - 1] = ${L.t1}[${L.i}] end end`;
+          return `${L.t2} = (${L.B} == -1) and (${L.top} - ${L.A}) or ${L.B}; ${L.t4} = ${L.R}[${L.A}]; if ${L.C} == 0 then if ${L.t2} > 0 then ${L.t4}(${v.tunpack}(${L.R}, ${L.A} + 1, ${L.A} + ${L.t2})) else ${L.t4}() end elseif ${L.C} == 1 then if ${L.t2} > 0 then ${L.R}[${L.A}] = ${L.t4}(${v.tunpack}(${L.R}, ${L.A} + 1, ${L.A} + ${L.t2})) else ${L.R}[${L.A}] = ${L.t4}() end else if ${L.t2} > 0 then ${L.t1} = ${v.tpack}(${L.t4}(${v.tunpack}(${L.R}, ${L.A} + 1, ${L.A} + ${L.t2}))) else ${L.t1} = ${v.tpack}(${L.t4}()) end; if ${L.C} == -1 then ${L.t3} = ${L.t1}.n; for ${L.i} = 1, ${L.t3} do ${L.R}[${L.A} + ${L.i} - 1] = ${L.t1}[${L.i}] end; ${L.top} = ${L.A} + ${L.t3} - 1 else for ${L.i} = 1, ${L.C} do ${L.R}[${L.A} + ${L.i} - 1] = ${L.t1}[${L.i}] end end end`;
         }
-        return `${L.t2} = (${L.B} == -1) and (${L.top} - ${L.A}) or ${L.B}; if ${L.t2} > 0 then ${L.t1} = ${v.tpack}(${L.R}[${L.A}](${v.tunpack}(${L.R}, ${L.A} + 1, ${L.A} + ${L.t2}))) else ${L.t1} = ${v.tpack}(${L.R}[${L.A}]()) end; if ${L.C} == -1 then ${L.t3} = ${L.t1}.n; for ${L.i} = 1, ${L.t3} do ${L.R}[${L.A} + ${L.i} - 1] = ${L.t1}[${L.i}] end; ${L.top} = ${L.A} + ${L.t3} - 1 elseif ${L.C} > 0 then for ${L.i} = 1, ${L.C} do ${L.R}[${L.A} + ${L.i} - 1] = ${L.t1}[${L.i}] end end`;
-      case 'TAILCALL':
-        return `${L.t2} = (${L.B} == -1) and (${L.top} - ${L.A}) or ${L.B}; if ${L.t2} > 0 then return ${L.R}[${L.A}](${v.tunpack}(${L.R}, ${L.A} + 1, ${L.A} + ${L.t2})) else return ${L.R}[${L.A}]() end`;
+        return `${L.t2} = (${L.B} == -1) and (${L.top} - ${L.A}) or ${L.B}; if ${L.C} == 0 then if ${L.t2} > 0 then ${L.R}[${L.A}](${v.tunpack}(${L.R}, ${L.A} + 1, ${L.A} + ${L.t2})) else ${L.R}[${L.A}]() end elseif ${L.C} == 1 then if ${L.t2} > 0 then ${L.R}[${L.A}] = ${L.R}[${L.A}](${v.tunpack}(${L.R}, ${L.A} + 1, ${L.A} + ${L.t2})) else ${L.R}[${L.A}] = ${L.R}[${L.A}]() end else if ${L.t2} > 0 then ${L.t1} = ${v.tpack}(${L.R}[${L.A}](${v.tunpack}(${L.R}, ${L.A} + 1, ${L.A} + ${L.t2}))) else ${L.t1} = ${v.tpack}(${L.R}[${L.A}]()) end; if ${L.C} == -1 then ${L.t3} = ${L.t1}.n; for ${L.i} = 1, ${L.t3} do ${L.R}[${L.A} + ${L.i} - 1] = ${L.t1}[${L.i}] end; ${L.top} = ${L.A} + ${L.t3} - 1 else for ${L.i} = 1, ${L.C} do ${L.R}[${L.A} + ${L.i} - 1] = ${L.t1}[${L.i}] end end end`;
       case 'RETURN':
         if (ver === 1) {
           return `if ${L.B} == 0 then return elseif ${L.B} == -1 then if ${L.top} >= ${L.A} then return ${v.tunpack}(${L.R}, ${L.A}, ${L.top}) else return end elseif ${L.B} == 1 then return ${L.R}[${L.A}] else return ${v.tunpack}(${L.R}, ${L.A}, ${L.A} + ${L.B} - 1) end`;
         }
         return `if ${L.B} == 0 then return elseif ${L.B} == 1 then return ${L.R}[${L.A}] elseif ${L.B} == -1 then if ${L.top} >= ${L.A} then return ${v.tunpack}(${L.R}, ${L.A}, ${L.top}) else return end else return ${v.tunpack}(${L.R}, ${L.A}, ${L.A} + ${L.B} - 1) end`;
+      case 'CLOSURE':
+        return `${L.t1} = ${L.protos}[${L.B}]; ${L.t2} = ${L.t1}[${obfNum(S.uv)}]; ${L.t3} = ${v.tcreate}(#${L.t2}); for ${L.i} = 1, #${L.t2} do ${L.t4} = ${L.t2}[${L.i}]; if ${L.t4}[1] == 1 then ${L.t3}[${L.i}] = ${L.R}[${L.t4}[2]] else ${L.t3}[${L.i}] = ${L.upvals}[${L.t4}[2]] end end; ${L.R}[${L.A}] = ${v.wrapProto}(${L.t1}, ${L.t3})`;
       case 'VARARG':
         return `if ${L.B} == -1 then for ${L.i} = 1, ${L.varargCount} do ${L.R}[${L.A} + ${L.i} - 1] = ${L.varargs}[${L.i}] end; ${L.top} = ${L.A} + ${L.varargCount} - 1 else for ${L.i} = 1, ${L.B} do ${L.R}[${L.A} + ${L.i} - 1] = ${L.varargs}[${L.i}] end end`;
-      case 'CLOSURE':
-        return `${L.t1} = ${L.protos}[${L.B}]; ${L.t2} = ${L.t1}[${obfNum(slotUpvals)}]; ${L.t3} = ${v.tcreate}(#${L.t2}); for ${L.i} = 1, #${L.t2} do ${L.t4} = ${L.t2}[${L.i}]; if ${L.t4}[1] == 1 then ${L.t3}[${L.i}] = ${L.R}[${L.t4}[2]] else ${L.t3}[${L.i}] = ${L.upvals}[${L.t4}[2]] end end; ${L.R}[${L.A}] = ${v.wrapProto}(${L.t1}, ${L.t3})`;
-      case 'CLOSE':
-      case 'NOP':
-        return `${L.top} = ${L.top}`;
+      case 'FORPREP':
+        return `${L.R}[${L.A} + 1] = ${v.tonum}(${L.R}[${L.A} + 1]); ${L.R}[${L.A} + 2] = ${v.tonum}(${L.R}[${L.A} + 2]); ${L.R}[${L.A}] = ${v.tonum}(${L.R}[${L.A}]) - ${L.R}[${L.A} + 2]; ${L.pc} = ${L.B}`;
+      case 'FORLOOP':
+        return `${L.t1} = ${L.R}[${L.A} + 2]; ${L.t2} = ${L.R}[${L.A}] + ${L.t1}; ${L.R}[${L.A}] = ${L.t2}; if (${L.t1} >= 0 and ${L.t2} <= ${L.R}[${L.A} + 1]) or (${L.t1} < 0 and ${L.t2} >= ${L.R}[${L.A} + 1]) then ${L.R}[${L.A} + 3] = ${L.t2}; ${L.pc} = ${L.B} end`;
+      case 'FORGPREP':
+        return `if ${v.type}(${L.R}[${L.A}]) == "table" then ${L.t1} = ${v.getmt}(${L.R}[${L.A}]); if ${L.t1} and ${L.t1}.__iter then ${L.R}[${L.A}], ${L.R}[${L.A} + 1], ${L.R}[${L.A} + 2] = ${L.t1}.__iter(${L.R}[${L.A}]) elseif not (${L.t1} and ${L.t1}.__call) then ${L.R}[${L.A} + 1] = ${L.R}[${L.A}]; ${L.R}[${L.A}] = ${v.next}; ${L.R}[${L.A} + 2] = nil end end; ${L.pc} = ${L.B}`;
+      case 'FORGLOOP':
+        return `${L.t1} = ${v.tpack}(${L.R}[${L.A}](${L.R}[${L.A} + 1], ${L.R}[${L.A} + 2])); if ${L.t1}[1] ~= nil then ${L.R}[${L.A} + 2] = ${L.t1}[1]; for ${L.i} = 1, ${L.C} do ${L.R}[${L.A} + 2 + ${L.i}] = ${L.t1}[${L.i}] end; ${L.pc} = ${L.B} end`;
       default:
         throw new Error(`Unknown VM opcode handler: ${slot.name}`);
     }
   }
 
-  // Balanced binary search tree over numeric dispatch slots (O(log N), 0 extra locals)
-  const rawSlots =
-    buildLayout.dispatchSlots ??
-    buildLayout.slots ??
-    buildLayout.dispatch ??
-    buildLayout.handlers;
-  if (!Array.isArray(rawSlots) || rawSlots.length === 0) {
-    throw new Error('buildLayout is missing dispatchSlots array');
-  }
-  const getSlotCode = (slot) => slot.code ?? slot.op ?? slot.id ?? slot.opcode;
-  const sortedSlots = [...rawSlots].sort((a, b) => getSlotCode(a) - getSlotCode(b));
+  // Frequency-weighted binary dispatch tree honoring buildLayout.hotSplit
+  const sortedSlots = [...buildLayout.allSlots].sort((a, b) => a.id - b.id);
 
-  function buildDispatchTree(lo, hi) {
+  function buildSubtree(lo, hi) {
     if (lo > hi) return '';
     if (lo === hi) return getHandlerBody(sortedSlots[lo]);
     const mid = Math.floor((lo + hi) / 2);
-    const pivot = getSlotCode(sortedSlots[mid]);
-    const left = buildDispatchTree(lo, mid);
-    const right = buildDispatchTree(mid + 1, hi);
+    const pivot = sortedSlots[mid].id;
+    const left = buildSubtree(lo, mid);
+    const right = buildSubtree(mid + 1, hi);
     if (crypto.randomInt(0, 2) === 0) {
       return `if ${L.op} <= ${obfNum(pivot)} then ${left} else ${right} end`;
     }
     return `if ${L.op} > ${obfNum(pivot)} then ${right} else ${left} end`;
   }
 
-  const dispatchTreeLua = buildDispatchTree(0, sortedSlots.length - 1);
+  let dispatchTreeLua;
+  if (
+    buildLayout.hotSplit &&
+    buildLayout.hotSplit.pivot > 0 &&
+    buildLayout.hotSplit.pivot < sortedSlots.length
+  ) {
+    const { hotAtLow, pivot } = buildLayout.hotSplit;
+    const lowTree = buildSubtree(0, pivot - 1);
+    const highTree = buildSubtree(pivot, sortedSlots.length - 1);
+    if (hotAtLow) {
+      dispatchTreeLua = `if ${L.op} < ${obfNum(pivot)} then ${lowTree} else ${highTree} end`;
+    } else {
+      dispatchTreeLua = `if ${L.op} >= ${obfNum(pivot)} then ${highTree} else ${lowTree} end`;
+    }
+  } else {
+    dispatchTreeLua = buildSubtree(0, sortedSlots.length - 1);
+  }
 
   // Payload chunking + decoy injection
-  const targetChunks = profile.targetChunks ?? profile.chunks ?? profile.payloadChunks ?? 16;
-  const decoyCount = profile.decoyChunks ?? profile.decoys ?? profile.payloadDecoys ?? 6;
   const { chunksLua, orderLua } = splitAndShufflePayload(
     encryptedB64,
-    targetChunks,
-    decoyCount,
+    profile.payloadTargetChunks,
+    profile.decoyPayloadChunks,
     buildLayout.b64Alphabet,
   );
 
-  const rc4KeyLua = `{${Array.from(buildLayout.rc4Key, (b) => obfNum(b & 0xff)).join(',')}}`;
+  // XOR-masked Base64 alphabet and RC4 key
+  const alphaEncLua = `{${buildLayout.b64Alphabet
+    .split('')
+    .map((ch) => obfNum(ch.charCodeAt(0) ^ buildLayout.alphaXorKey))
+    .join(',')}}`;
+  const rc4KeyEncLua = `{${buildLayout.rc4Key
+    .map((b) => obfNum((b & 0xff) ^ buildLayout.rc4KeyXor))
+    .join(',')}}`;
   const { tags } = buildLayout;
 
   // Randomized Control-Flow Flattening (CFF) state IDs for loader
@@ -399,7 +416,11 @@ export function buildLuauVmWrapper(encryptedB64, buildLayout, options = {}) {
     ST_DONE,
   ] = uniqueStates;
 
-  // Shuffled CFF loader states matching serializer.js layers 1-3 + dual checksum
+  const hookCheckExpr =
+    options.antiTamper !== false
+      ? `, ${v.bxor}(${v.bxor}(${obfNum(buildLayout.hookA)}, ${obfNum(buildLayout.hookB)}), ${obfNum(buildLayout.hookExp)})`
+      : '';
+
   const cffCases = shuffleArray([
     {
       id: ST_REASSEMBLE,
@@ -416,9 +437,10 @@ export function buildLuauVmWrapper(encryptedB64, buildLayout, options = {}) {
     {
       id: ST_B64MAP,
       body: [
-        `${v.lt1} = "${escapeLuaString(buildLayout.b64Alphabet)}"`,
+        `${v.lt1} = ${alphaEncLua}`,
         `${v.lt2} = ${v.tcreate}(256)`,
-        `for ${v.li} = 1, 64 do ${v.lt2}[${v.sbyte}(${v.lt1}, ${v.li})] = ${v.li} - 1 end`,
+        `for ${v.li} = 1, 64 do ${v.lt2}[${v.bxor}(${v.lt1}[${v.li}], ${obfNum(buildLayout.alphaXorKey)})] = ${v.li} - 1 end`,
+        `${v.tclear}(${v.lt1})`,
         `${v.M}[${obfNum(M_B64MAP)}] = ${v.lt2}`,
         `${v.st} = ${obfNum(ST_DECODE_B64)}`,
       ].join('; '),
@@ -435,7 +457,6 @@ export function buildLuauVmWrapper(encryptedB64, buildLayout, options = {}) {
       ].join('; '),
     },
     {
-      // Layer 1 inverse: Dynamic Fisher-Yates S-Box -> InvS-Box
       id: ST_BUILD_SBOX,
       body: [
         `${v.lt1} = ${v.tcreate}(256)`,
@@ -450,21 +471,19 @@ export function buildLuauVmWrapper(encryptedB64, buildLayout, options = {}) {
       ].join('; '),
     },
     {
-      // Layer 2: RC4 KSA
       id: ST_RC4_KSA,
       body: [
-        `${v.lt1} = ${rc4KeyLua}`,
+        `${v.lt1} = ${rc4KeyEncLua}`,
         `${v.lt2} = ${v.tcreate}(256)`,
         `for ${v.li} = 0, 255 do ${v.lt2}[${v.li}] = ${v.li} end`,
         `${v.lj} = 0`,
-        `for ${v.li} = 0, 255 do ${v.lj} = (${v.lj} + ${v.lt2}[${v.li}] + ${v.lt1}[(${v.li} % #${v.lt1}) + 1]) % 256; ${v.lt2}[${v.li}], ${v.lt2}[${v.lj}] = ${v.lt2}[${v.lj}], ${v.lt2}[${v.li}] end`,
+        `for ${v.li} = 0, 255 do ${v.lj} = (${v.lj} + ${v.lt2}[${v.li}] + ${v.bxor}(${v.lt1}[(${v.li} % #${v.lt1}) + 1], ${obfNum(buildLayout.rc4KeyXor)})) % 256; ${v.lt2}[${v.li}], ${v.lt2}[${v.lj}] = ${v.lt2}[${v.lj}], ${v.lt2}[${v.li}] end`,
         `${v.M}[${obfNum(M_RC4)}] = ${v.lt2}`,
         `${v.tclear}(${v.lt1})`,
         `${v.st} = ${obfNum(ST_DECRYPT)}`,
       ].join('; '),
     },
     {
-      // Layer 3 inverse: RC4 PRGA + CBC byte-chaining + InvS-Box
       id: ST_DECRYPT,
       body: [
         `${v.lt1} = ${v.M}[${obfNum(M_BYTES)}]`,
@@ -476,13 +495,12 @@ export function buildLuauVmWrapper(encryptedB64, buildLayout, options = {}) {
       ].join('; '),
     },
     {
-      // Dual integrity checksum recovery -> unlocks dispMask & argKey
       id: ST_CHECKSUM,
       body: [
         `${v.lt1} = ${v.M}[${obfNum(M_BYTES)}]`,
         `${v.lt2} = 0; ${v.lt3} = 0`,
         `for ${v.li} = 1, ${v.M}[${obfNum(M_RAWLEN)}] do ${v.lj} = ${v.lt1}[${v.li}]; ${v.lt4} = ${v.li} - 1; ${v.lt2} = (${v.lt2} + ${v.lj} * ((${v.lt4} % 17) + 1)) % 256; ${v.lt3} = (${v.lt3} + ${v.bxor}(${v.lj}, (${v.lt4} * 7) % 256)) % 256 end`,
-        `${v.M}[${obfNum(M_DISPMASK)}] = ${v.bxor}(${obfNum(buildLayout.storedDispMask)}, ${v.lt2})`,
+        `${v.M}[${obfNum(M_DISPMASK)}] = ${v.bxor}(${obfNum(buildLayout.storedDispMask)}, ${v.lt2}${hookCheckExpr})`,
         `${v.M}[${obfNum(M_ARGKEY)}] = ${v.bxor}(${obfNum(buildLayout.storedArgKey)}, ${v.lt3})`,
         `${v.M}[${obfNum(M_POS)}] = 1`,
         `${v.st} = ${obfNum(ST_DESERIALIZE)}`,
@@ -524,16 +542,14 @@ export function buildLuauVmWrapper(encryptedB64, buildLayout, options = {}) {
   const rpUp = id(), rpPr = id(), rpN = id(), rpI = id(), rpTag = id();
   const rpLen = id(), rpBuf = id(), rpJ = id(), rpROff = id();
 
-  // Build readProto header lines in exact buildLayout.headerOrder
   const headerLines = buildLayout.headerOrder.map((field) => {
-    if (field === 'numParams') return `  ${rpOut}[${obfNum(slotNumParams)}] = ${v.readVarUint}()`;
-    if (field === 'isVararg') return `  ${rpOut}[${obfNum(slotIsVararg)}] = ${v.readByte}()`;
-    if (field === 'maxReg') return `  ${rpOut}[${obfNum(slotMaxReg)}] = ${v.readVarUint}()`;
+    if (field === 'numParams') return `  ${rpOut}[${obfNum(S.numParams)}] = ${v.readVarUint}()`;
+    if (field === 'isVararg') return `  ${rpOut}[${obfNum(S.isVararg)}] = ${v.readByte}()`;
+    if (field === 'maxReg') return `  ${rpOut}[${obfNum(S.maxReg)}] = ${v.readVarUint}()`;
     if (field === 'protoKey') return `  ${rpPKey} = ${v.bxor}(${v.readByte}(), ${rpDispMask})`;
     throw new Error(`Unknown headerOrder field: ${field}`);
   });
 
-  // Build readProto section lines in exact buildLayout.sectionOrder
   const sectionLines = [];
   for (const section of buildLayout.sectionOrder) {
     if (section === 'consts') {
@@ -559,7 +575,7 @@ export function buildLuauVmWrapper(encryptedB64, buildLayout, options = {}) {
         `      ${rpK}[${rpI}] = ${v.tconcat}(${rpBuf})`,
         `    end`,
         `  end`,
-        `  ${rpOut}[${obfNum(slotK)}] = ${rpK}`,
+        `  ${rpOut}[${obfNum(S.K)}] = ${rpK}`,
       );
     } else if (section === 'code') {
       sectionLines.push(
@@ -572,35 +588,29 @@ export function buildLuauVmWrapper(encryptedB64, buildLayout, options = {}) {
         `    ${rpB}[${rpI}] = ${v.readVarInt}() - ${obfNum(buildLayout.bOff)} + ${rpArgKey} + ${rpROff}`,
         `    ${rpC}[${rpI}] = ${v.readVarInt}() - ${obfNum(buildLayout.cOff)} - ${rpArgKey} - ((${rpROff} * 3) % 97)`,
         `  end`,
-        `  ${rpOut}[${obfNum(slotOp)}] = ${rpOp}`,
-        `  ${rpOut}[${obfNum(slotA)}] = ${rpA}`,
-        `  ${rpOut}[${obfNum(slotB)}] = ${rpB}`,
-        `  ${rpOut}[${obfNum(slotC)}] = ${rpC}`,
+        `  ${rpOut}[${obfNum(S.cOp)}] = ${rpOp}`,
+        `  ${rpOut}[${obfNum(S.cA)}] = ${rpA}`,
+        `  ${rpOut}[${obfNum(S.cB)}] = ${rpB}`,
+        `  ${rpOut}[${obfNum(S.cC)}] = ${rpC}`,
       );
     } else if (section === 'upvalues') {
       sectionLines.push(
         `  ${rpN} = ${v.readVarUint}()`,
         `  ${rpUp} = ${v.tcreate}(${rpN})`,
         `  for ${rpI} = 1, ${rpN} do ${rpUp}[${rpI}] = { ${v.readByte}(), ${v.readVarUint}() } end`,
-        `  ${rpOut}[${obfNum(slotUpvals)}] = ${rpUp}`,
+        `  ${rpOut}[${obfNum(S.uv)}] = ${rpUp}`,
       );
     } else if (section === 'protos') {
       sectionLines.push(
         `  ${rpN} = ${v.readVarUint}()`,
         `  ${rpPr} = ${v.tcreate}(${rpN})`,
         `  for ${rpI} = 1, ${rpN} do ${rpPr}[${rpI}] = ${v.readProto}() end`,
-        `  ${rpOut}[${obfNum(slotProtos)}] = ${rpPr}`,
+        `  ${rpOut}[${obfNum(S.protos)}] = ${rpPr}`,
       );
     } else {
       throw new Error(`Unknown sectionOrder section: ${section}`);
     }
   }
-
-  const regBase = buildLayout.regBase ?? 0;
-  const paramCopyLua =
-    regBase === 0
-      ? `for ${L.i} = 1, ${L.numParams} do ${L.R}[${L.i} - 1] = ${L.args}[${L.i}] end`
-      : `for ${L.i} = 1, ${L.numParams} do ${L.R}[${L.i}] = ${L.args}[${L.i}] end`;
 
   const lines = [
     `return (function(...)`,
@@ -608,6 +618,7 @@ export function buildLuauVmWrapper(encryptedB64, buildLayout, options = {}) {
     `local ${v.schar}, ${v.sbyte} = string.char, string.byte`,
     `local ${v.tunpack}, ${v.tpack}, ${v.tcreate}, ${v.tclear}, ${v.tconcat} = table.unpack, table.pack, table.create, table.clear, table.concat`,
     `local ${v.mfloor}, ${v.mldexp} = math.floor, math.ldexp`,
+    `local ${v.tonum}, ${v.tostr}, ${v.type}, ${v.getmt}, ${v.next} = tonumber, tostring, type, getmetatable, next`,
     `local ${v.env} = (getfenv and getfenv(0)) or _G`,
     `local ${v.M} = ${v.tcreate}(${obfNum(12)})`,
     `local ${v.st}, ${v.li}, ${v.lj}, ${v.lt1}, ${v.lt2}, ${v.lt3}, ${v.lt4}, ${v.lt5}`,
@@ -682,19 +693,20 @@ export function buildLuauVmWrapper(encryptedB64, buildLayout, options = {}) {
     `  local ${rpN}, ${rpI}, ${rpTag}, ${rpLen}, ${rpBuf}, ${rpJ}, ${rpROff}`,
     ...headerLines,
     ...sectionLines,
+    `  ${rpOut}[${obfNum(S.pool)}] = {}`,
     `  return ${rpOut}`,
     `end`,
 
     `${v.wrapProto} = function(${L.proto}, ${L.upvals})`,
-    `  local ${L.K} = ${L.proto}[${obfNum(slotK)}]`,
-    `  local ${L.cOp} = ${L.proto}[${obfNum(slotOp)}]`,
-    `  local ${L.cA} = ${L.proto}[${obfNum(slotA)}]`,
-    `  local ${L.cB} = ${L.proto}[${obfNum(slotB)}]`,
-    `  local ${L.cC} = ${L.proto}[${obfNum(slotC)}]`,
-    `  local ${L.protos} = ${L.proto}[${obfNum(slotProtos)}]`,
-    `  local ${L.numParams} = ${L.proto}[${obfNum(slotNumParams)}]`,
-    `  local ${L.isVararg} = ${L.proto}[${obfNum(slotIsVararg)}]`,
-    `  local ${L.maxReg} = ${L.proto}[${obfNum(slotMaxReg)}]`,
+    `  local ${L.K} = ${L.proto}[${obfNum(S.K)}]`,
+    `  local ${L.cOp} = ${L.proto}[${obfNum(S.cOp)}]`,
+    `  local ${L.cA} = ${L.proto}[${obfNum(S.cA)}]`,
+    `  local ${L.cB} = ${L.proto}[${obfNum(S.cB)}]`,
+    `  local ${L.cC} = ${L.proto}[${obfNum(S.cC)}]`,
+    `  local ${L.protos} = ${L.proto}[${obfNum(S.protos)}]`,
+    `  local ${L.numParams} = ${L.proto}[${obfNum(S.numParams)}]`,
+    `  local ${L.isVararg} = ${L.proto}[${obfNum(S.isVararg)}]`,
+    `  local ${L.maxReg} = ${L.proto}[${obfNum(S.maxReg)}]`,
     `  return function(...)`,
     `    local ${L.R} = ${v.tcreate}(${L.maxReg} + ${obfNum(4)})`,
     `    local ${L.args} = ${v.tpack}(...)`,
@@ -702,7 +714,7 @@ export function buildLuauVmWrapper(encryptedB64, buildLayout, options = {}) {
     `    local ${L.pc}, ${L.top} = 1, 0`,
     `    local ${L.op}, ${L.A}, ${L.B}, ${L.C}`,
     `    local ${L.i}, ${L.t1}, ${L.t2}, ${L.t3}, ${L.t4}`,
-    `    ${paramCopyLua}`,
+    `    for ${L.i} = 1, ${L.numParams} do ${L.R}[${L.i}] = ${L.args}[${L.i}] end`,
     `    if ${L.isVararg} ~= 0 then`,
     `      ${L.varargCount} = ${L.args}.n - ${L.numParams}`,
     `      if ${L.varargCount} < 0 then ${L.varargCount} = 0 end`,
@@ -729,8 +741,7 @@ export function buildLuauVmWrapper(encryptedB64, buildLayout, options = {}) {
     `end)(...)`,
   ];
 
-  const minify = options.minify ?? profile.minify ?? false;
-  const output = minify
+  const output = options.minify
     ? lines.map((line) => line.trim()).filter(Boolean).join(' ')
     : lines.join('\n');
 
