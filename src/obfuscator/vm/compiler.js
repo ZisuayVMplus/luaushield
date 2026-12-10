@@ -74,6 +74,28 @@ const CONST_C_OPS = new Set([
   'NEQKJMPF',
 ]);
 
+const JUMP_OPS = new Set([
+  'JMP',
+  'JMPF',
+  'JMPT',
+  'LTJMPF',
+  'LEJMPF',
+  'EQJMPF',
+  'NEQJMPF',
+  'LTKJMPF',
+  'LEKJMPF',
+  'GTKJMPF',
+  'GEKJMPF',
+  'EQKJMPF',
+  'NEQKJMPF',
+  'FORPREP',
+  'FORLOOP',
+  'FORGPREP',
+  'FORGLOOP',
+]);
+
+const UNCONDITIONAL_END_OPS = new Set(['JMP', 'RETURN', 'FORPREP', 'FORGPREP']);
+
 const DECOY_STRINGS = [
   'Players', 'ReplicatedStorage', 'RunService', 'Workspace', 'HttpService',
   'TweenService', 'UserInputService', 'Lighting', 'CoreGui', 'StarterGui',
@@ -335,6 +357,120 @@ function isMultiResultExpr(expr) {
       expr.type === 'MethodCallExpression' ||
       expr.type === 'VarargLiteral')
   );
+}
+
+/**
+ * Splits a compiled instruction array into basic blocks, shuffles their physical order,
+ * and relinks all jump/fallthrough targets with zero semantic change.
+ */
+function shuffleBasicBlocks(code, pickSlot, allSlots, stats) {
+  const n = code.length;
+  if (n < 8) return code;
+
+  const leaderSet = new Set([1]);
+  for (let i = 0; i < n; i++) {
+    const pc = i + 1;
+    const inst = code[i];
+    if (JUMP_OPS.has(inst.opName)) {
+      if (inst.b >= 1 && inst.b <= n) {
+        leaderSet.add(inst.b);
+      }
+      if (pc + 1 <= n) {
+        leaderSet.add(pc + 1);
+      }
+    } else if (inst.opName === 'RETURN') {
+      if (pc + 1 <= n) {
+        leaderSet.add(pc + 1);
+      }
+    }
+  }
+
+  const leaders = Array.from(leaderSet).sort((a, b) => a - b);
+  const blockCount = leaders.length;
+  if (blockCount < 4 || blockCount > 450) return code;
+
+  const blocks = [];
+  for (let b = 0; b < blockCount; b++) {
+    const startPc = leaders[b];
+    const endPc = b + 1 < blockCount ? leaders[b + 1] - 1 : n;
+    const insts = code.slice(startPc - 1, endPc);
+    const lastOp = insts[insts.length - 1].opName;
+    const fallsThrough = b + 1 < blockCount && !UNCONDITIONAL_END_OPS.has(lastOp);
+    blocks.push({
+      index: b,
+      origStartPc: startPc,
+      insts,
+      fallsThrough,
+      nextBlock: b + 1,
+    });
+  }
+
+  const order = blocks.map((_, idx) => idx);
+  for (let i = order.length - 1; i > 0; i--) {
+    const j = crypto.randomInt(0, i + 1);
+    [order[i], order[j]] = [order[j], order[i]];
+  }
+
+  const makeJmp = () => {
+    const slot = pickSlot('JMP', false);
+    allSlots[slot].weight += 1;
+    stats.instructions++;
+    return { slot, op: 0, opName: 'JMP', a: 0, b: 0, c: 0 };
+  };
+
+  const newCode = [];
+  let entryJmp = null;
+  if (order[0] !== 0) {
+    entryJmp = makeJmp();
+    newCode.push(entryJmp);
+  }
+
+  const blockNewStartPc = new Array(blockCount);
+  const origPcToNewPc = new Map();
+  const pendingFallthroughs = [];
+
+  for (let pos = 0; pos < order.length; pos++) {
+    const bIdx = order[pos];
+    const blk = blocks[bIdx];
+    const newStart = newCode.length + 1;
+    blockNewStartPc[bIdx] = newStart;
+    origPcToNewPc.set(blk.origStartPc, newStart);
+
+    for (const inst of blk.insts) {
+      newCode.push(inst);
+    }
+
+    if (blk.fallsThrough) {
+      const nextPlacedIdx = pos + 1 < order.length ? order[pos + 1] : -1;
+      if (nextPlacedIdx !== blk.nextBlock) {
+        const ftJmp = makeJmp();
+        newCode.push(ftJmp);
+        pendingFallthroughs.push({ inst: ftJmp, targetBlock: blk.nextBlock });
+      }
+    }
+  }
+
+  if (entryJmp) {
+    entryJmp.b = blockNewStartPc[0];
+  }
+
+  for (const ft of pendingFallthroughs) {
+    ft.inst.b = blockNewStartPc[ft.targetBlock];
+  }
+
+  const fallthroughSet = new Set(pendingFallthroughs.map((f) => f.inst));
+  for (const inst of newCode) {
+    if (inst === entryJmp || fallthroughSet.has(inst)) continue;
+    if (JUMP_OPS.has(inst.opName)) {
+      if (origPcToNewPc.has(inst.b)) {
+        inst.b = origPcToNewPc.get(inst.b);
+      } else if (inst.b > n) {
+        inst.b = newCode.length + 1;
+      }
+    }
+  }
+
+  return newCode;
 }
 
 export function compileChunkToBytecode(chunk, buildLayout) {
@@ -872,7 +1008,6 @@ export function compileChunkToBytecode(chunk, buildLayout) {
         }
 
         case 'MemberExpression': {
-          // v4 Superinstruction: global.field -> GETGFIELD
           if (expr.base.type === 'Identifier') {
             const resolved = lookupVar(expr.base.name);
             if (resolved.kind === 'global') {
@@ -1057,7 +1192,6 @@ export function compileChunkToBytecode(chunk, buildLayout) {
 
           const selfReg = allocReg();
           const k = addAsciiConst(expr.method);
-          // v4 Superinstruction: global:Method(...) -> GETGSELF
           if (expr.base.type === 'Identifier' && lookupVar(expr.base.name).kind === 'global') {
             emit('GETGSELF', funcReg, addAsciiConst(expr.base.name), k);
           } else {
@@ -1758,7 +1892,6 @@ export function compileChunkToBytecode(chunk, buildLayout) {
       oldToNew[oldIdx + 1] = newIdx + 1;
     }
 
-    // Independent checks: superinstructions (GETGFIELD, GETGSELF, SETFIELDK) remap BOTH b & c
     for (const inst of code) {
       if (CONST_B_OPS.has(inst.opName)) {
         inst.b = oldToNew[inst.b];
@@ -1768,12 +1901,16 @@ export function compileChunkToBytecode(chunk, buildLayout) {
       }
     }
 
+    const finalCode = profile.shuffleBlocks
+      ? shuffleBasicBlocks(code, pickSlot, allSlots, stats)
+      : code;
+
     return {
       numParams,
       isVararg: Boolean(fnInfo.isVararg),
       maxReg,
       consts: shuffledConsts,
-      code,
+      code: finalCode,
       upvalues,
       protos,
     };
