@@ -7,7 +7,7 @@ function createIdentGenerator() {
   return function nextIdent() {
     while (true) {
       let s = prefixes[crypto.randomInt(0, prefixes.length)];
-      const len = crypto.randomInt(9, 14);
+      const len = crypto.randomInt(10, 15);
       for (let i = 0; i < len; i++) {
         s += chars[crypto.randomInt(0, chars.length)];
       }
@@ -19,268 +19,467 @@ function createIdentGenerator() {
   };
 }
 
+/**
+ * Turns any integer into a positive-operand arithmetic expression (never creates `--`)
+ */
+function obfNum(n) {
+  const k = crypto.randomInt(1000, 95000);
+  if (n >= 0) {
+    return `(${n + k}-${k})`;
+  }
+  return `(${k}-${k - n})`;
+}
+
+function splitAndShufflePayload(str) {
+  const chunkSize = Math.max(32, Math.min(256, Math.ceil(str.length / 40)));
+  const rawChunks = [];
+  for (let i = 0; i < str.length; i += chunkSize) {
+    rawChunks.push(str.slice(i, i + chunkSize));
+  }
+  const indices = rawChunks.map((_, i) => i);
+  for (let i = indices.length - 1; i > 0; i--) {
+    const j = crypto.randomInt(0, i + 1);
+    [indices[i], indices[j]] = [indices[j], indices[i]];
+  }
+
+  const shuffledChunks = new Array(rawChunks.length);
+  const order = new Array(rawChunks.length);
+  for (let pos = 0; pos < indices.length; pos++) {
+    const origIdx = indices[pos];
+    shuffledChunks[pos] = rawChunks[origIdx];
+    order[origIdx] = pos + 1; // 1-based for Luau
+  }
+
+  const chunksLua = `{${shuffledChunks.map((c) => `"${c}"`).join(',')}}`;
+  const orderLua = `{${order.join(',')}}`;
+  return { chunksLua, orderLua };
+}
+
 export function buildLuauVmWrapper(encryptedB64, buildLayout, options = {}) {
   const id = createIdentGenerator();
+  const S = buildLayout.protoSlots;
 
+  // Randomize EVERY single identifier inside the entire VM runtime
   const v = {
-    payload: id(),
-    b64Alpha: id(),
-    b64Map: id(),
-    decodeB64: id(),
-    bytes: id(),
-    pos: id(),
-    readByte: id(),
-    readVarUint: id(),
-    readVarInt: id(),
-    readF64: id(),
-    readProto: id(),
-    state: id(),
-    xorKey: id(),
-    dispMask: id(),
-    bxor: id(),
-    band: id(),
-    rshift: id(),
-    lshift: id(),
-    schar: id(),
-    sbyte: id(),
-    tunpack: id(),
-    tpack: id(),
-    tcreate: id(),
-    tclear: id(),
-    tconcat: id(),
-    mfloor: id(),
-    mldexp: id(),
-    env: id(),
-    wrapProto: id(),
-    mainProto: id(),
+    bxor: id(), band: id(), rshift: id(), lshift: id(),
+    schar: id(), sbyte: id(), tunpack: id(), tpack: id(),
+    tcreate: id(), tclear: id(), tconcat: id(), mfloor: id(),
+    mldexp: id(), env: id(),
+    chunks: id(), order: id(), rebuilt: id(), payload: id(),
+    alphaEnc: id(), b64Map: id(), decodeB64: id(),
+    bytes: id(), rawLen: id(),
+    sbox: id(), invSbox: id(), sState: id(),
+    state: id(), prev: id(), csum: id(), dispMask: id(),
+    pos: id(), readByte: id(), readVarUint: id(), readVarInt: id(),
+    readF64: id(), readProto: id(), wrapProto: id(), mainProto: id(),
   };
 
-  const op = buildLayout.opMap;
+  // Runtime execution locals (inside wrapProto & dispatch loop)
+  const L = {
+    proto: id(), upvals: id(), K: id(), cOp: id(), cA: id(), cB: id(), cC: id(),
+    protos: id(), numParams: id(), isVararg: id(), maxReg: id(),
+    R: id(), varargs: id(), varargCount: id(), args: id(),
+    pc: id(), top: id(), op: id(), A: id(), B: id(), C: id(),
+    i: id(), t1: id(), t2: id(), t3: id(), t4: id(),
+  };
 
-  const handlers = [
-    { code: op.LOADK, body: `R[A] = K[B]` },
-    { code: op.LOADNIL, body: `for i = A, A + B - 1 do R[i] = nil end` },
-    { code: op.LOADBOOL, body: `R[A] = (B ~= 0); if C ~= 0 then pc = pc + 1 end` },
-    { code: op.MOVE, body: `R[A] = R[B]` },
-    { code: op.NEWBOX, body: `R[A] = { R[B] }` },
-    { code: op.GETBOX, body: `R[A] = R[B][1]` },
-    { code: op.SETBOX, body: `R[B][1] = R[A]` },
-    { code: op.GETUPVAL, body: `R[A] = upvals[B][1]` },
-    { code: op.SETUPVAL, body: `upvals[B][1] = R[A]` },
-    { code: op.GETGLOBAL, body: `R[A] = ${v.env}[K[B]]` },
-    { code: op.SETGLOBAL, body: `${v.env}[K[B]] = R[A]` },
-    { code: op.NEWTABLE, body: `R[A] = {}` },
-    { code: op.GETTABLE, body: `R[A] = R[B][R[C]]` },
-    { code: op.SETTABLE, body: `R[A][R[B]] = R[C]` },
-    { code: op.GETFIELD, body: `R[A] = R[B][K[C]]` },
-    { code: op.SETFIELD, body: `R[A][K[B]] = R[C]` },
-    {
-      code: op.SETLIST,
-      body: `local tbl = R[A]; local lim = (B == -1) and (top - A) or B; for i = 1, lim do tbl[C + i - 1] = R[A + i] end`,
-    },
-    { code: op.SELF, body: `local obj = R[B]; R[A + 1] = obj; R[A] = obj[K[C]]` },
-    { code: op.ADD, body: `R[A] = R[B] + R[C]` },
-    { code: op.SUB, body: `R[A] = R[B] - R[C]` },
-    { code: op.MUL, body: `R[A] = R[B] * R[C]` },
-    { code: op.DIV, body: `R[A] = R[B] / R[C]` },
-    { code: op.IDIV, body: `R[A] = ${v.mfloor}(R[B] / R[C])` },
-    { code: op.MOD, body: `R[A] = R[B] % R[C]` },
-    { code: op.POW, body: `R[A] = R[B] ^ R[C]` },
-    { code: op.CONCAT, body: `R[A] = R[B] .. R[C]` },
-    { code: op.UNM, body: `R[A] = -R[B]` },
-    { code: op.NOT, body: `R[A] = not R[B]` },
-    { code: op.LEN, body: `R[A] = #R[B]` },
-    { code: op.TOSTR, body: `R[A] = tostring(R[B])` },
-    { code: op.EQ, body: `R[A] = (R[B] == R[C])` },
-    { code: op.NEQ, body: `R[A] = (R[B] ~= R[C])` },
-    { code: op.LT, body: `R[A] = (R[B] < R[C])` },
-    { code: op.LE, body: `R[A] = (R[B] <= R[C])` },
-    { code: op.JMP, body: `pc = B` },
-    { code: op.JMPF, body: `if not R[A] then pc = B end` },
-    { code: op.JMPT, body: `if R[A] then pc = B end` },
-    {
-      code: op.CALL,
-      body: `
-        local fn = R[A]
-        if C == 1 then
-          if B == 0 then
-            R[A] = fn()
-          elseif B == 1 then
-            R[A] = fn(R[A + 1])
-          elseif B == 2 then
-            R[A] = fn(R[A + 1], R[A + 2])
-          elseif B == 3 then
-            R[A] = fn(R[A + 1], R[A + 2], R[A + 3])
-          elseif B == 4 then
-            R[A] = fn(R[A + 1], R[A + 2], R[A + 3], R[A + 4])
-          else
-            local argc = (B == -1) and (top - A) or B
-            R[A] = fn(${v.tunpack}(R, A + 1, A + argc))
-          end
-          top = A
-        elseif C == 0 then
-          if B == 0 then
-            fn()
-          elseif B == 1 then
-            fn(R[A + 1])
-          elseif B == 2 then
-            fn(R[A + 1], R[A + 2])
-          elseif B == 3 then
-            fn(R[A + 1], R[A + 2], R[A + 3])
-          elseif B == 4 then
-            fn(R[A + 1], R[A + 2], R[A + 3], R[A + 4])
-          else
-            local argc = (B == -1) and (top - A) or B
-            fn(${v.tunpack}(R, A + 1, A + argc))
-          end
-        else
-          local argc = (B == -1) and (top - A) or B
-          local res = ${v.tpack}(fn(${v.tunpack}(R, A + 1, A + argc)))
-          if C == -1 then
-            for i = 1, res.n do R[A + i - 1] = res[i] end
-            top = A + res.n - 1
-          else
-            for i = 1, C do R[A + i - 1] = res[i] end
-            top = A + C - 1
-          end
-        end
-      `,
-    },
-    {
-      code: op.RETURN,
-      body: `
-        if B == 0 then
-          if ${v.tclear} then ${v.tclear}(R); proto._p = R end
-          return
-        elseif B == 1 then
-          local rv = R[A]
-          if ${v.tclear} then ${v.tclear}(R); proto._p = R end
-          return rv
-        end
-        local cnt = (B == -1) and (top - A + 1) or B
-        if cnt <= 0 then
-          if ${v.tclear} then ${v.tclear}(R); proto._p = R end
-          return
-        end
-        return ${v.tunpack}(R, A, A + cnt - 1)
-      `,
-    },
-    {
-      code: op.CLOSURE,
-      body: `
-        local subProto = protos[B]
-        local uvDesc = subProto.uv
-        local uvLen = #uvDesc
-        if uvLen == 0 then
-          R[A] = ${v.wrapProto}(subProto, nil)
-        else
-          local childUpvals = ${v.tcreate}(uvLen)
-          for i = 1, uvLen do
-            local desc = uvDesc[i]
-            if desc[1] == 1 then
-              childUpvals[i] = R[desc[2]]
+  function getHandlerBody(slot) {
+    if (slot.kind === 'decoy') {
+      const decoys = [
+        `${L.R}[${L.A}] = ${v.bxor}(${L.R}[${L.B}] or 0, ${L.R}[${L.C}] or 0)`,
+        `local ${L.t1} = ${L.R}[${L.B}]; ${L.R}[${L.A}] = ${L.t1}`,
+        `if ${L.A} < 0 then ${L.pc} = ${L.pc} + 1 end`,
+        `${L.R}[${L.A}] = (${L.R}[${L.B}] == ${L.R}[${L.C}])`,
+        `${L.R}[${L.A}] = (${L.R}[${L.B}] or 0) + (${L.R}[${L.C}] or 0)`,
+        `${L.R}[${L.A}] = (${L.R}[${L.B}] or 0) - (${L.R}[${L.C}] or 0)`,
+        `${L.R}[${L.A}] = not ${L.R}[${L.B}]`,
+        `local ${L.t1} = ${L.K}[${L.B}]; ${L.R}[${L.A}] = ${L.t1}`,
+        `${L.R}[${L.A}] = {}`,
+        `local ${L.t1} = ${L.R}[${L.B}]; if ${L.t1} == nil then ${L.R}[${L.A}] = nil end`,
+        `${L.R}[${L.A}] = ${v.band}(${L.R}[${L.B}] or 0, ${L.R}[${L.C}] or 0)`,
+        `if ${L.R}[${L.A}] ~= ${L.R}[${L.A}] then ${L.pc} = ${L.B} end`,
+        `${L.R}[${L.A}] = ${L.R}[${L.B}]`,
+        `${L.top} = ${L.top}`,
+      ];
+      return decoys[slot.variant % decoys.length];
+    }
+
+    const alt = slot.variant === 1;
+    switch (slot.name) {
+      case 'LOADK':
+        return alt
+          ? `local ${L.t1} = ${L.K}[${L.B}]; ${L.R}[${L.A}] = ${L.t1}`
+          : `${L.R}[${L.A}] = ${L.K}[${L.B}]`;
+      case 'LOADNIL':
+        return `for ${L.i} = ${L.A}, ${L.A} + ${L.B} - 1 do ${L.R}[${L.i}] = nil end`;
+      case 'LOADBOOL':
+        return `${L.R}[${L.A}] = (${L.B} ~= 0); if ${L.C} ~= 0 then ${L.pc} = ${L.pc} + 1 end`;
+      case 'MOVE':
+        return alt
+          ? `local ${L.t1} = ${L.R}[${L.B}]; ${L.R}[${L.A}] = ${L.t1}`
+          : `${L.R}[${L.A}] = ${L.R}[${L.B}]`;
+      case 'NEWBOX':
+        return `${L.R}[${L.A}] = { ${L.R}[${L.B}] }`;
+      case 'GETBOX':
+        return `${L.R}[${L.A}] = ${L.R}[${L.B}][1]`;
+      case 'SETBOX':
+        return `${L.R}[${L.B}][1] = ${L.R}[${L.A}]`;
+      case 'GETUPVAL':
+        return `${L.R}[${L.A}] = ${L.upvals}[${L.B}][1]`;
+      case 'SETUPVAL':
+        return `${L.upvals}[${L.B}][1] = ${L.R}[${L.A}]`;
+      case 'GETGLOBAL':
+        return alt
+          ? `local ${L.t1} = ${L.K}[${L.B}]; ${L.R}[${L.A}] = ${v.env}[${L.t1}]`
+          : `${L.R}[${L.A}] = ${v.env}[${L.K}[${L.B}]]`;
+      case 'SETGLOBAL':
+        return `${v.env}[${L.K}[${L.B}]] = ${L.R}[${L.A}]`;
+      case 'NEWTABLE':
+        return `${L.R}[${L.A}] = {}`;
+      case 'GETTABLE':
+        return `${L.R}[${L.A}] = ${L.R}[${L.B}][${L.R}[${L.C}]]`;
+      case 'SETTABLE':
+        return `${L.R}[${L.A}][${L.R}[${L.B}]] = ${L.R}[${L.C}]`;
+      case 'GETFIELD':
+        return alt
+          ? `local ${L.t1} = ${L.R}[${L.B}]; ${L.R}[${L.A}] = ${L.t1}[${L.K}[${L.C}]]`
+          : `${L.R}[${L.A}] = ${L.R}[${L.B}][${L.K}[${L.C}]]`;
+      case 'SETFIELD':
+        return alt
+          ? `local ${L.t1} = ${L.R}[${L.A}]; ${L.t1}[${L.K}[${L.B}]] = ${L.R}[${L.C}]`
+          : `${L.R}[${L.A}][${L.K}[${L.B}]] = ${L.R}[${L.C}]`;
+      case 'SETLIST':
+        return `local ${L.t1} = ${L.R}[${L.A}]; local ${L.t2} = (${L.B} == -1) and (${L.top} - ${L.A}) or ${L.B}; for ${L.i} = 1, ${L.t2} do ${L.t1}[${L.C} + ${L.i} - 1] = ${L.R}[${L.A} + ${L.i}] end`;
+      case 'SELF':
+        return alt
+          ? `local ${L.t1} = ${L.R}[${L.B}]; ${L.R}[${L.A}] = ${L.t1}[${L.K}[${L.C}]]; ${L.R}[${L.A} + 1] = ${L.t1}`
+          : `local ${L.t1} = ${L.R}[${L.B}]; ${L.R}[${L.A} + 1] = ${L.t1}; ${L.R}[${L.A}] = ${L.t1}[${L.K}[${L.C}]]`;
+      case 'ADD':
+        return alt
+          ? `local ${L.t1} = ${L.R}[${L.B}]; ${L.R}[${L.A}] = ${L.t1} + ${L.R}[${L.C}]`
+          : `${L.R}[${L.A}] = ${L.R}[${L.B}] + ${L.R}[${L.C}]`;
+      case 'SUB':
+        return alt
+          ? `local ${L.t1} = ${L.R}[${L.B}]; ${L.R}[${L.A}] = ${L.t1} - ${L.R}[${L.C}]`
+          : `${L.R}[${L.A}] = ${L.R}[${L.B}] - ${L.R}[${L.C}]`;
+      case 'MUL':
+        return alt
+          ? `local ${L.t1} = ${L.R}[${L.B}]; ${L.R}[${L.A}] = ${L.t1} * ${L.R}[${L.C}]`
+          : `${L.R}[${L.A}] = ${L.R}[${L.B}] * ${L.R}[${L.C}]`;
+      case 'DIV':
+        return `${L.R}[${L.A}] = ${L.R}[${L.B}] / ${L.R}[${L.C}]`;
+      case 'IDIV':
+        return `${L.R}[${L.A}] = ${v.mfloor}(${L.R}[${L.B}] / ${L.R}[${L.C}])`;
+      case 'MOD':
+        return `${L.R}[${L.A}] = ${L.R}[${L.B}] % ${L.R}[${L.C}]`;
+      case 'POW':
+        return `${L.R}[${L.A}] = ${L.R}[${L.B}] ^ ${L.R}[${L.C}]`;
+      case 'CONCAT':
+        return `${L.R}[${L.A}] = ${L.R}[${L.B}] .. ${L.R}[${L.C}]`;
+      case 'UNM':
+        return `${L.R}[${L.A}] = -${L.R}[${L.B}]`;
+      case 'NOT':
+        return `${L.R}[${L.A}] = not ${L.R}[${L.B}]`;
+      case 'LEN':
+        return `${L.R}[${L.A}] = #${L.R}[${L.B}]`;
+      case 'TOSTR':
+        return `${L.R}[${L.A}] = tostring(${L.R}[${L.B}])`;
+      case 'EQ':
+        return `${L.R}[${L.A}] = (${L.R}[${L.B}] == ${L.R}[${L.C}])`;
+      case 'NEQ':
+        return `${L.R}[${L.A}] = (${L.R}[${L.B}] ~= ${L.R}[${L.C}])`;
+      case 'LT':
+        return `${L.R}[${L.A}] = (${L.R}[${L.B}] < ${L.R}[${L.C}])`;
+      case 'LE':
+        return `${L.R}[${L.A}] = (${L.R}[${L.B}] <= ${L.R}[${L.C}])`;
+      case 'JMP':
+        return alt ? `local ${L.t1} = ${L.B}; ${L.pc} = ${L.t1}` : `${L.pc} = ${L.B}`;
+      case 'JMPF':
+        return alt
+          ? `if ${L.R}[${L.A}] then else ${L.pc} = ${L.B} end`
+          : `if not ${L.R}[${L.A}] then ${L.pc} = ${L.B} end`;
+      case 'JMPT':
+        return `if ${L.R}[${L.A}] then ${L.pc} = ${L.B} end`;
+      case 'CALL':
+        return `
+          local ${L.t1} = ${L.R}[${L.A}]
+          if ${L.C} == 1 then
+            if ${L.B} == 0 then
+              ${L.R}[${L.A}] = ${L.t1}()
+            elseif ${L.B} == 1 then
+              ${L.R}[${L.A}] = ${L.t1}(${L.R}[${L.A} + 1])
+            elseif ${L.B} == 2 then
+              ${L.R}[${L.A}] = ${L.t1}(${L.R}[${L.A} + 1], ${L.R}[${L.A} + 2])
+            elseif ${L.B} == 3 then
+              ${L.R}[${L.A}] = ${L.t1}(${L.R}[${L.A} + 1], ${L.R}[${L.A} + 2], ${L.R}[${L.A} + 3])
+            elseif ${L.B} == 4 then
+              ${L.R}[${L.A}] = ${L.t1}(${L.R}[${L.A} + 1], ${L.R}[${L.A} + 2], ${L.R}[${L.A} + 3], ${L.R}[${L.A} + 4])
             else
-              childUpvals[i] = upvals[desc[2]]
+              local ${L.t2} = (${L.B} == -1) and (${L.top} - ${L.A}) or ${L.B}
+              ${L.R}[${L.A}] = ${L.t1}(${v.tunpack}(${L.R}, ${L.A} + 1, ${L.A} + ${L.t2}))
+            end
+            ${L.top} = ${L.A}
+          elseif ${L.C} == 0 then
+            if ${L.B} == 0 then
+              ${L.t1}()
+            elseif ${L.B} == 1 then
+              ${L.t1}(${L.R}[${L.A} + 1])
+            elseif ${L.B} == 2 then
+              ${L.t1}(${L.R}[${L.A} + 1], ${L.R}[${L.A} + 2])
+            elseif ${L.B} == 3 then
+              ${L.t1}(${L.R}[${L.A} + 1], ${L.R}[${L.A} + 2], ${L.R}[${L.A} + 3])
+            elseif ${L.B} == 4 then
+              ${L.t1}(${L.R}[${L.A} + 1], ${L.R}[${L.A} + 2], ${L.R}[${L.A} + 3], ${L.R}[${L.A} + 4])
+            else
+              local ${L.t2} = (${L.B} == -1) and (${L.top} - ${L.A}) or ${L.B}
+              ${L.t1}(${v.tunpack}(${L.R}, ${L.A} + 1, ${L.A} + ${L.t2}))
+            end
+          else
+            local ${L.t2} = (${L.B} == -1) and (${L.top} - ${L.A}) or ${L.B}
+            local ${L.t3} = ${v.tpack}(${L.t1}(${v.tunpack}(${L.R}, ${L.A} + 1, ${L.A} + ${L.t2})))
+            if ${L.C} == -1 then
+              for ${L.i} = 1, ${L.t3}.n do ${L.R}[${L.A} + ${L.i} - 1] = ${L.t3}[${L.i}] end
+              ${L.top} = ${L.A} + ${L.t3}.n - 1
+            else
+              for ${L.i} = 1, ${L.C} do ${L.R}[${L.A} + ${L.i} - 1] = ${L.t3}[${L.i}] end
+              ${L.top} = ${L.A} + ${L.C} - 1
             end
           end
-          R[A] = ${v.wrapProto}(subProto, childUpvals)
-        end
-      `,
-    },
-    {
-      code: op.VARARG,
-      body: `
-        local cnt = (B == -1) and varargCount or B
-        for i = 1, cnt do R[A + i - 1] = varargs[i] end
-        top = A + cnt - 1
-      `,
-    },
-    {
-      code: op.FORPREP,
-      body: `
-        R[A] = tonumber(R[A])
-        R[A + 1] = tonumber(R[A + 1])
-        R[A + 2] = tonumber(R[A + 2])
-        R[A] = R[A] - R[A + 2]
-        pc = B
-      `,
-    },
-    {
-      code: op.FORLOOP,
-      body: `
-        local step = R[A + 2]
-        local idx = R[A] + step
-        local limit = R[A + 1]
-        if (step > 0 and idx <= limit) or (step <= 0 and idx >= limit) then
-          R[A] = idx
-          R[A + 3] = idx
-          pc = B
-        end
-      `,
-    },
-    {
-      code: op.FORGPREP,
-      body: `
-        if type(R[A]) == "table" then
-          local mt = getmetatable(R[A])
-          if type(mt) == "table" and mt.__iter then
-            R[A], R[A + 1], R[A + 2] = mt.__iter(R[A])
+        `;
+      case 'RETURN':
+        return `
+          if ${L.B} == 0 then
+            if ${v.tclear} then ${v.tclear}(${L.R}); ${L.proto}[${S.pool}] = ${L.R} end
+            return
+          elseif ${L.B} == 1 then
+            local ${L.t1} = ${L.R}[${L.A}]
+            if ${v.tclear} then ${v.tclear}(${L.R}); ${L.proto}[${S.pool}] = ${L.R} end
+            return ${L.t1}
+          end
+          local ${L.t2} = (${L.B} == -1) and (${L.top} - ${L.A} + 1) or ${L.B}
+          if ${L.t2} <= 0 then
+            if ${v.tclear} then ${v.tclear}(${L.R}); ${L.proto}[${S.pool}] = ${L.R} end
+            return
+          end
+          return ${v.tunpack}(${L.R}, ${L.A}, ${L.A} + ${L.t2} - 1)
+        `;
+      case 'CLOSURE':
+        return `
+          local ${L.t1} = ${L.protos}[${L.B}]
+          local ${L.t2} = ${L.t1}[${S.uv}]
+          local ${L.t3} = #${L.t2}
+          if ${L.t3} == 0 then
+            ${L.R}[${L.A}] = ${v.wrapProto}(${L.t1}, nil)
           else
-            R[A + 1] = R[A]
-            R[A] = next
-            R[A + 2] = nil
+            local ${L.t4} = ${v.tcreate}(${L.t3})
+            for ${L.i} = 1, ${L.t3} do
+              local ${L.t1} = ${L.t2}[${L.i}]
+              if ${L.t1}[1] == 1 then
+                ${L.t4}[${L.i}] = ${L.R}[${L.t1}[2]]
+              else
+                ${L.t4}[${L.i}] = ${L.upvals}[${L.t1}[2]]
+              end
+            end
+            ${L.R}[${L.A}] = ${v.wrapProto}(${L.protos}[${L.B}], ${L.t4})
           end
-        end
-        pc = B
-      `,
-    },
-    {
-      code: op.FORGLOOP,
-      body: `
-        if C == 2 then
-          local k, val = R[A](R[A + 1], R[A + 2])
-          if k ~= nil then
-            R[A + 2] = k
-            R[A + 3] = k
-            R[A + 4] = val
-            pc = B
+        `;
+      case 'VARARG':
+        return `
+          local ${L.t1} = (${L.B} == -1) and ${L.varargCount} or ${L.B}
+          for ${L.i} = 1, ${L.t1} do ${L.R}[${L.A} + ${L.i} - 1] = ${L.varargs}[${L.i}] end
+          ${L.top} = ${L.A} + ${L.t1} - 1
+        `;
+      case 'FORPREP':
+        return `
+          ${L.R}[${L.A}] = tonumber(${L.R}[${L.A}])
+          ${L.R}[${L.A} + 1] = tonumber(${L.R}[${L.A} + 1])
+          ${L.R}[${L.A} + 2] = tonumber(${L.R}[${L.A} + 2])
+          ${L.R}[${L.A}] = ${L.R}[${L.A}] - ${L.R}[${L.A} + 2]
+          ${L.pc} = ${L.B}
+        `;
+      case 'FORLOOP':
+        return `
+          local ${L.t1} = ${L.R}[${L.A} + 2]
+          local ${L.t2} = ${L.R}[${L.A}] + ${L.t1}
+          local ${L.t3} = ${L.R}[${L.A} + 1]
+          if (${L.t1} > 0 and ${L.t2} <= ${L.t3}) or (${L.t1} <= 0 and ${L.t2} >= ${L.t3}) then
+            ${L.R}[${L.A}] = ${L.t2}
+            ${L.R}[${L.A} + 3] = ${L.t2}
+            ${L.pc} = ${L.B}
           end
-        elseif C == 1 then
-          local k = R[A](R[A + 1], R[A + 2])
-          if k ~= nil then
-            R[A + 2] = k
-            R[A + 3] = k
-            pc = B
+        `;
+      case 'FORGPREP':
+        return `
+          if type(${L.R}[${L.A}]) == "table" then
+            local ${L.t1} = getmetatable(${L.R}[${L.A}])
+            if type(${L.t1}) == "table" and ${L.t1}.__iter then
+              ${L.R}[${L.A}], ${L.R}[${L.A} + 1], ${L.R}[${L.A} + 2] = ${L.t1}.__iter(${L.R}[${L.A}])
+            else
+              ${L.R}[${L.A} + 1] = ${L.R}[${L.A}]
+              ${L.R}[${L.A}] = next
+              ${L.R}[${L.A} + 2] = nil
+            end
           end
-        else
-          local res = ${v.tpack}(R[A](R[A + 1], R[A + 2]))
-          if res[1] ~= nil then
-            R[A + 2] = res[1]
-            for i = 1, C do R[A + 2 + i] = res[i] end
-            pc = B
+          ${L.pc} = ${L.B}
+        `;
+      case 'FORGLOOP':
+        return `
+          if ${L.C} == 2 then
+            local ${L.t1}, ${L.t2} = ${L.R}[${L.A}](${L.R}[${L.A} + 1], ${L.R}[${L.A} + 2])
+            if ${L.t1} ~= nil then
+              ${L.R}[${L.A} + 2] = ${L.t1}
+              ${L.R}[${L.A} + 3] = ${L.t1}
+              ${L.R}[${L.A} + 4] = ${L.t2}
+              ${L.pc} = ${L.B}
+            end
+          elseif ${L.C} == 1 then
+            local ${L.t1} = ${L.R}[${L.A}](${L.R}[${L.A} + 1], ${L.R}[${L.A} + 2])
+            if ${L.t1} ~= nil then
+              ${L.R}[${L.A} + 2] = ${L.t1}
+              ${L.R}[${L.A} + 3] = ${L.t1}
+              ${L.pc} = ${L.B}
+            end
+          else
+            local ${L.t1} = ${v.tpack}(${L.R}[${L.A}](${L.R}[${L.A} + 1], ${L.R}[${L.A} + 2]))
+            if ${L.t1}[1] ~= nil then
+              ${L.R}[${L.A} + 2] = ${L.t1}[1]
+              for ${L.i} = 1, ${L.C} do ${L.R}[${L.A} + 2 + ${L.i}] = ${L.t1}[${L.i}] end
+              ${L.pc} = ${L.B}
+            end
           end
-        end
-      `,
-    },
-  ];
+        `;
+      default:
+        throw new Error(`No handler for opcode ${slot.name}`);
+    }
+  }
 
-  handlers.sort((a, b) => a.code - b.code);
+  const handlers = buildLayout.allSlots
+    .map((slot) => ({ code: slot.id, body: getHandlerBody(slot) }))
+    .sort((a, b) => a.code - b.code);
 
   function buildDispatchTree(slice) {
-    if (slice.length === 1) {
-      return slice[0].body.trim();
-    }
+    if (slice.length === 1) return slice[0].body.trim();
     const mid = Math.floor(slice.length / 2);
     const pivot = slice[mid].code;
     const left = buildDispatchTree(slice.slice(0, mid));
     const right = buildDispatchTree(slice.slice(mid));
-    return `if opcode < ${pivot} then ${left} else ${right} end`;
+    return `if ${L.op} < ${obfNum(pivot)} then ${left} else ${right} end`;
   }
 
   const dispatchCode = buildDispatchTree(handlers);
 
-  const PAYLOAD_TOKEN = '__LUAUSHIELD_PAYLOAD_TOKEN__';
-  const ALPHA_TOKEN = '__LUAUSHIELD_ALPHA_TOKEN__';
+  // Local names for decoder & readProto
+  const D = {
+    str: id(), len: id(), out: id(), n: id(), i: id(), j: id(),
+    c1: id(), c2: id(), c3: id(), c4: id(), b3: id(), b4: id(), tr: id(),
+    b: id(), res: id(), sh: id(), u: id(), h: id(),
+    b1: id(), b2: id(), b5: id(), b6: id(), b7: id(), b8: id(),
+    sg: id(), ex: id(), mn: id(),
+    k1: id(), k2: id(), kb: id(), cb: id(), tmp: id(),
+    pNum: id(), pVar: id(), pMax: id(),
+    cnt: id(), K: id(), tag: id(), sl: id(), pts: id(), rm: id(), ch: id(), bf: id(), pidx: id(), sk: id(),
+    cOp: id(), cA: id(), cB: id(), cC: id(), om: id(), ro: id(),
+    uv: id(), pr: id(), outP: id(),
+  };
+
+  // Build shuffled readProto header code
+  const headerCode = buildLayout.headerOrder
+    .map((f) => {
+      if (f === 'numParams') return `local ${D.pNum} = ${v.readVarUint}()`;
+      if (f === 'isVararg') return `local ${D.pVar} = (${v.readByte}() == 1)`;
+      return `local ${D.pMax} = ${v.readVarUint}()`;
+    })
+    .join('\n');
+
+  // Build shuffled readProto sections code
+  const { tags } = buildLayout;
+  const sectionsCode = buildLayout.sectionOrder
+    .map((sec) => {
+      if (sec === 'consts') {
+        return `
+          local ${D.cnt} = ${v.readVarUint}()
+          local ${D.K} = ${v.tcreate}(${D.cnt})
+          for ${D.i} = 1, ${D.cnt} do
+            local ${D.tag} = ${v.readByte}()
+            if ${D.tag} == ${obfNum(tags.nil)} then
+              ${D.K}[${D.i}] = nil
+            elseif ${D.tag} == ${obfNum(tags.true)} then
+              ${D.K}[${D.i}] = true
+            elseif ${D.tag} == ${obfNum(tags.false)} then
+              ${D.K}[${D.i}] = false
+            elseif ${D.tag} == ${obfNum(tags.num)} then
+              ${D.K}[${D.i}] = ${v.readF64}()
+            elseif ${D.tag} == ${obfNum(tags.str)} then
+              local ${D.sl} = ${v.readVarUint}()
+              if ${D.sl} == 0 then
+                ${D.K}[${D.i}] = ""
+              else
+                local ${D.pts} = {}
+                local ${D.rm} = ${D.sl}
+                local ${D.pidx} = 0
+                while ${D.rm} > 0 do
+                  local ${D.ch} = ${D.rm} > 256 and 256 or ${D.rm}
+                  local ${D.bf} = ${v.tcreate}(${D.ch})
+                  for ${D.j} = 1, ${D.ch} do
+                    local ${D.sk} = (${obfNum(buildLayout.strKey)} + ${D.i} * ${obfNum(buildLayout.strIdxStep)} + ${D.pidx} * ${obfNum(buildLayout.strPosStep)}) % 256
+                    ${D.bf}[${D.j}] = ${v.bxor}(${v.readByte}(), ${D.sk})
+                    ${D.pidx} = ${D.pidx} + 1
+                  end
+                  ${D.pts}[#${D.pts} + 1] = ${v.schar}(${v.tunpack}(${D.bf}, 1, ${D.ch}))
+                  ${D.rm} = ${D.rm} - ${D.ch}
+                end
+                ${D.K}[${D.i}] = ${v.tconcat}(${D.pts})
+              end
+            end
+          end
+        `;
+      }
+      if (sec === 'code') {
+        return `
+          local ${D.cnt} = ${v.readVarUint}()
+          local ${D.cOp} = ${v.tcreate}(${D.cnt})
+          local ${D.cA} = ${v.tcreate}(${D.cnt})
+          local ${D.cB} = ${v.tcreate}(${D.cnt})
+          local ${D.cC} = ${v.tcreate}(${D.cnt})
+          for ${D.i} = 1, ${D.cnt} do
+            local ${D.om} = (${v.dispMask} + ((${D.i} * ${obfNum(buildLayout.opStep)}) % 256)) % 256
+            ${D.cOp}[${D.i}] = ${v.bxor}(${v.readByte}(), ${D.om})
+            local ${D.ro} = (${D.i} * ${obfNum(buildLayout.argStep)}) % 127
+            ${D.cA}[${D.i}] = ${v.readVarInt}() - ${obfNum(buildLayout.aOff)} - ${D.ro}
+            ${D.cB}[${D.i}] = ${v.readVarInt}() - ${obfNum(buildLayout.bOff)} + ${D.ro}
+            ${D.cC}[${D.i}] = ${v.readVarInt}() - ${obfNum(buildLayout.cOff)} - ((${D.ro} * 3) % 97)
+          end
+        `;
+      }
+      if (sec === 'upvalues') {
+        return `
+          local ${D.cnt} = ${v.readVarUint}()
+          local ${D.uv} = ${v.tcreate}(${D.cnt})
+          for ${D.i} = 1, ${D.cnt} do
+            ${D.uv}[${D.i}] = { ${v.readByte}(), ${v.readVarUint}() }
+          end
+        `;
+      }
+      return `
+        local ${D.cnt} = ${v.readVarUint}()
+        local ${D.pr} = ${v.tcreate}(${D.cnt})
+        for ${D.i} = 1, ${D.cnt} do
+          ${D.pr}[${D.i}] = ${v.readProto}()
+        end
+      `;
+    })
+    .join('\n');
+
+  const padByte = buildLayout.b64Pad.charCodeAt(0);
+  const alphaBytesLua = `{${buildLayout.b64Alphabet
+    .split('')
+    .map((ch) => ch.charCodeAt(0) ^ buildLayout.alphaXorKey)
+    .join(',')}}`;
+  const { chunksLua, orderLua } = splitAndShufflePayload(encryptedB64);
+
+  const CHUNKS_TOKEN = '__LS_CHUNKS_TOKEN__';
+  const ORDER_TOKEN = '__LS_ORDER_TOKEN__';
+  const ALPHA_BYTES_TOKEN = '__LS_ALPHA_TOKEN__';
 
   const vmSource = `
 return (function(...)
@@ -299,229 +498,201 @@ return (function(...)
   local ${v.mldexp} = math.ldexp
   local ${v.env} = (getfenv and getfenv(1)) or _ENV
 
-  local ${v.payload} = "${PAYLOAD_TOKEN}"
-  local ${v.b64Alpha} = "${ALPHA_TOKEN}"
+  local ${v.chunks} = ${CHUNKS_TOKEN}
+  local ${v.order} = ${ORDER_TOKEN}
+  local ${v.rebuilt} = ${v.tcreate}(#${v.order})
+  for ${D.i} = 1, #${v.order} do
+    ${v.rebuilt}[${D.i}] = ${v.chunks}[${v.order}[${D.i}]]
+  end
+  local ${v.payload} = ${v.tconcat}(${v.rebuilt})
+
+  local ${v.alphaEnc} = ${ALPHA_BYTES_TOKEN}
   local ${v.b64Map} = {}
-  for i = 1, 64 do
-    ${v.b64Map}[${v.sbyte}(${v.b64Alpha}, i)] = i - 1
+  for ${D.i} = 1, 64 do
+    ${v.b64Map}[${v.bxor}(${v.alphaEnc}[${D.i}], ${obfNum(buildLayout.alphaXorKey)})] = ${D.i} - 1
   end
 
-  local function ${v.decodeB64}(str)
-    local len = #str
-    local out = ${v.tcreate}(${v.mfloor}(len * 3 / 4))
-    local n = 0
-    local i = 1
-    while i <= len do
-      local c1 = ${v.b64Map}[${v.sbyte}(str, i)] or 0
-      local c2 = ${v.b64Map}[${v.sbyte}(str, i + 1)] or 0
-      local b3 = ${v.sbyte}(str, i + 2)
-      local b4 = ${v.sbyte}(str, i + 3)
-      local c3 = ${v.b64Map}[b3] or 0
-      local c4 = ${v.b64Map}[b4] or 0
-      local triple = ${v.lshift}(c1, 18) + ${v.lshift}(c2, 12) + ${v.lshift}(c3, 6) + c4
-      n = n + 1
-      out[n] = ${v.band}(${v.rshift}(triple, 16), 255)
-      if b3 ~= 61 then
-        n = n + 1
-        out[n] = ${v.band}(${v.rshift}(triple, 8), 255)
+  local function ${v.decodeB64}(${D.str})
+    local ${D.len} = #${D.str}
+    local ${D.out} = ${v.tcreate}(${v.mfloor}(${D.len} * 3 / 4))
+    local ${D.n} = 0
+    local ${D.i} = 1
+    while ${D.i} <= ${D.len} do
+      local ${D.c1} = ${v.b64Map}[${v.sbyte}(${D.str}, ${D.i})] or 0
+      local ${D.c2} = ${v.b64Map}[${v.sbyte}(${D.str}, ${D.i} + 1)] or 0
+      local ${D.b3} = ${v.sbyte}(${D.str}, ${D.i} + 2)
+      local ${D.b4} = ${v.sbyte}(${D.str}, ${D.i} + 3)
+      local ${D.c3} = ${v.b64Map}[${D.b3}] or 0
+      local ${D.c4} = ${v.b64Map}[${D.b4}] or 0
+      local ${D.tr} = ${v.lshift}(${D.c1}, 18) + ${v.lshift}(${D.c2}, 12) + ${v.lshift}(${D.c3}, 6) + ${D.c4}
+      ${D.n} = ${D.n} + 1
+      ${D.out}[${D.n}] = ${v.band}(${v.rshift}(${D.tr}, 16), 255)
+      if ${D.b3} ~= ${obfNum(padByte)} then
+        ${D.n} = ${D.n} + 1
+        ${D.out}[${D.n}] = ${v.band}(${v.rshift}(${D.tr}, 8), 255)
       end
-      if b4 ~= 61 then
-        n = n + 1
-        out[n] = ${v.band}(triple, 255)
+      if ${D.b4} ~= ${obfNum(padByte)} then
+        ${D.n} = ${D.n} + 1
+        ${D.out}[${D.n}] = ${v.band}(${D.tr}, 255)
       end
-      i = i + 4
+      ${D.i} = ${D.i} + 4
     end
-    return out, n
+    return ${D.out}, ${D.n}
   end
 
-  local ${v.bytes}, rawLen = ${v.decodeB64}(${v.payload})
-  local ${v.state} = ${buildLayout.seed}
-  local ${v.xorKey} = ${buildLayout.xorKey}
-  local ${v.dispMask} = ${buildLayout.dispatchMask}
+  local ${v.bytes}, ${v.rawLen} = ${v.decodeB64}(${v.payload})
 
-  for i = 1, rawLen do
-    ${v.state} = (${v.state} * 1664525 + 1013904223) % 4294967296
-    local kb = ${v.bxor}(${v.bxor}(${v.rshift}(${v.state}, 16), ${v.xorKey}), (i - 1) % 256)
-    ${v.bytes}[i] = ${v.bxor}(${v.bytes}[i], kb)
+  local ${v.sbox} = ${v.tcreate}(256)
+  for ${D.i} = 1, 256 do ${v.sbox}[${D.i}] = ${D.i} - 1 end
+  local ${v.sState} = ${obfNum(buildLayout.sboxSeed)}
+  for ${D.i} = 256, 2, -1 do
+    ${v.sState} = (${v.sState} * ${obfNum(buildLayout.sboxMul)} + ${obfNum(buildLayout.sboxInc)}) % 4294967296
+    local ${D.j} = (${v.sState} % ${D.i}) + 1
+    local ${D.tmp} = ${v.sbox}[${D.i}]
+    ${v.sbox}[${D.i}] = ${v.sbox}[${D.j}]
+    ${v.sbox}[${D.j}] = ${D.tmp}
   end
+  local ${v.invSbox} = ${v.tcreate}(256)
+  for ${D.i} = 1, 256 do
+    ${v.invSbox}[${v.sbox}[${D.i}] + 1] = ${D.i} - 1
+  end
+
+  local ${v.state} = ${obfNum(buildLayout.streamSeed)}
+  local ${v.prev} = ${obfNum(buildLayout.iv)}
+  local ${v.csum} = 0
+  for ${D.i} = 1, ${v.rawLen} do
+    ${v.state} = (${v.state} * ${obfNum(buildLayout.streamMul)} + ${obfNum(buildLayout.streamInc)}) % 4294967296
+    local ${D.k1} = ${v.band}(${v.rshift}(${v.state}, 16), 255)
+    local ${D.k2} = ((${D.i} - 1) * ${obfNum(buildLayout.stepMul)}) % 256
+    local ${D.kb} = ${v.bxor}(${v.bxor}(${D.k1}, ${obfNum(buildLayout.xorKey)}), ${v.bxor}(${v.prev}, ${D.k2}))
+    local ${D.cb} = ${v.bytes}[${D.i}]
+    ${v.prev} = ${D.cb}
+    local ${D.b} = ${v.invSbox}[${v.bxor}(${D.cb}, ${D.kb}) + 1]
+    ${v.bytes}[${D.i}] = ${D.b}
+    ${v.csum} = (${v.csum} + ${D.b} * (((${D.i} - 1) % 17) + 1)) % 256
+  end
+  local ${v.dispMask} = ${v.bxor}(${obfNum(buildLayout.storedDispMask)}, ${v.csum})
 
   local ${v.pos} = 1
   local function ${v.readByte}()
-    local b = ${v.bytes}[${v.pos}]
+    local ${D.b} = ${v.bytes}[${v.pos}]
     ${v.pos} = ${v.pos} + 1
-    return b
+    return ${D.b}
   end
 
   local function ${v.readVarUint}()
-    local res = 0
-    local shift = 0
+    local ${D.res} = 0
+    local ${D.sh} = 0
     while true do
-      local b = ${v.readByte}()
-      res = res + ${v.lshift}(${v.band}(b, 127), shift)
-      if ${v.band}(b, 128) == 0 then break end
-      shift = shift + 7
+      local ${D.b} = ${v.readByte}()
+      ${D.res} = ${D.res} + ${v.lshift}(${v.band}(${D.b}, 127), ${D.sh})
+      if ${v.band}(${D.b}, 128) == 0 then break end
+      ${D.sh} = ${D.sh} + 7
     end
-    return res
+    return ${D.res}
   end
 
   local function ${v.readVarInt}()
-    local u = ${v.readVarUint}()
-    local half = ${v.rshift}(u, 1)
-    if ${v.band}(u, 1) == 1 then
-      return -half - 1
+    local ${D.u} = ${v.readVarUint}()
+    local ${D.h} = ${v.rshift}(${D.u}, 1)
+    if ${v.band}(${D.u}, 1) == 1 then
+      return -${D.h} - 1
     end
-    return half
+    return ${D.h}
   end
 
   local function ${v.readF64}()
-    local b1, b2, b3, b4 = ${v.readByte}(), ${v.readByte}(), ${v.readByte}(), ${v.readByte}()
-    local b5, b6, b7, b8 = ${v.readByte}(), ${v.readByte}(), ${v.readByte}(), ${v.readByte}()
-    local sign = (${v.band}(b8, 128) ~= 0) and -1 or 1
-    local exp = ${v.lshift}(${v.band}(b8, 127), 4) + ${v.rshift}(b7, 4)
-    local mant = (${v.band}(b7, 15) * 281474976710656)
-      + (b6 * 1099511627776)
-      + (b5 * 4294967296)
-      + (b4 * 16777216)
-      + (b3 * 65536)
-      + (b2 * 256)
-      + b1
-    if exp == 0 then
-      if mant == 0 then return sign * 0.0 end
-      return sign * ${v.mldexp}(mant / 4503599627370496, -1022)
-    elseif exp == 2047 then
-      if mant == 0 then return sign * math.huge end
+    local ${D.b1}, ${D.b2}, ${D.b3}, ${D.b4} = ${v.readByte}(), ${v.readByte}(), ${v.readByte}(), ${v.readByte}()
+    local ${D.b5}, ${D.b6}, ${D.b7}, ${D.b8} = ${v.readByte}(), ${v.readByte}(), ${v.readByte}(), ${v.readByte}()
+    local ${D.sg} = (${v.band}(${D.b8}, 128) ~= 0) and -1 or 1
+    local ${D.ex} = ${v.lshift}(${v.band}(${D.b8}, 127), 4) + ${v.rshift}(${D.b7}, 4)
+    local ${D.mn} = (${v.band}(${D.b7}, 15) * 281474976710656)
+      + (${D.b6} * 1099511627776)
+      + (${D.b5} * 4294967296)
+      + (${D.b4} * 16777216)
+      + (${D.b3} * 65536)
+      + (${D.b2} * 256)
+      + ${D.b1}
+    if ${D.ex} == 0 then
+      if ${D.mn} == 0 then return ${D.sg} * 0.0 end
+      return ${D.sg} * ${v.mldexp}(${D.mn} / 4503599627370496, -1022)
+    elseif ${D.ex} == 2047 then
+      if ${D.mn} == 0 then return ${D.sg} * math.huge end
       return 0 / 0
     end
-    return sign * ${v.mldexp}(1 + mant / 4503599627370496, exp - 1023)
+    return ${D.sg} * ${v.mldexp}(1 + ${D.mn} / 4503599627370496, ${D.ex} - 1023)
   end
 
   local function ${v.readProto}()
-    local numParams = ${v.readVarUint}()
-    local isVararg = (${v.readByte}() == 1)
-    local maxReg = ${v.readVarUint}()
-
-    local constCount = ${v.readVarUint}()
-    local K = ${v.tcreate}(constCount)
-    for i = 1, constCount do
-      local tag = ${v.readByte}()
-      if tag == 0 then
-        K[i] = nil
-      elseif tag == 1 then
-        K[i] = true
-      elseif tag == 2 then
-        K[i] = false
-      elseif tag == 3 then
-        K[i] = ${v.readF64}()
-      elseif tag == 4 then
-        local slen = ${v.readVarUint}()
-        if slen == 0 then
-          K[i] = ""
-        else
-          local parts = {}
-          local rem = slen
-          while rem > 0 do
-            local chunk = rem > 256 and 256 or rem
-            local buf = ${v.tcreate}(chunk)
-            for j = 1, chunk do buf[j] = ${v.readByte}() end
-            parts[#parts + 1] = ${v.schar}(${v.tunpack}(buf, 1, chunk))
-            rem = rem - chunk
-          end
-          K[i] = ${v.tconcat}(parts)
-        end
-      end
-    end
-
-    local codeCount = ${v.readVarUint}()
-    local cOp = ${v.tcreate}(codeCount)
-    local cA = ${v.tcreate}(codeCount)
-    local cB = ${v.tcreate}(codeCount)
-    local cC = ${v.tcreate}(codeCount)
-    for i = 1, codeCount do
-      cOp[i] = ${v.bxor}(${v.readByte}(), ${v.dispMask})
-      cA[i] = ${v.readVarInt}()
-      cB[i] = ${v.readVarInt}()
-      cC[i] = ${v.readVarInt}()
-    end
-
-    local uvCount = ${v.readVarUint}()
-    local uv = ${v.tcreate}(uvCount)
-    for i = 1, uvCount do
-      uv[i] = { ${v.readByte}(), ${v.readVarUint}() }
-    end
-
-    local protoCount = ${v.readVarUint}()
-    local protos = ${v.tcreate}(protoCount)
-    for i = 1, protoCount do
-      protos[i] = ${v.readProto}()
-    end
-
-    return {
-      numParams = numParams,
-      isVararg = isVararg,
-      maxReg = maxReg,
-      K = K,
-      cOp = cOp,
-      cA = cA,
-      cB = cB,
-      cC = cC,
-      uv = uv,
-      protos = protos,
-    }
+    ${headerCode}
+    ${sectionsCode}
+    local ${D.outP} = ${v.tcreate}(11)
+    ${D.outP}[${S.numParams}] = ${D.pNum}
+    ${D.outP}[${S.isVararg}] = ${D.pVar}
+    ${D.outP}[${S.maxReg}] = ${D.pMax}
+    ${D.outP}[${S.K}] = ${D.K}
+    ${D.outP}[${S.cOp}] = ${D.cOp}
+    ${D.outP}[${S.cA}] = ${D.cA}
+    ${D.outP}[${S.cB}] = ${D.cB}
+    ${D.outP}[${S.cC}] = ${D.cC}
+    ${D.outP}[${S.uv}] = ${D.uv}
+    ${D.outP}[${S.protos}] = ${D.pr}
+    return ${D.outP}
   end
 
-  local function ${v.wrapProto}(proto, upvals)
-    local K = proto.K
-    local cOp = proto.cOp
-    local cA = proto.cA
-    local cB = proto.cB
-    local cC = proto.cC
-    local protos = proto.protos
-    local numParams = proto.numParams
-    local isVararg = proto.isVararg
-    local maxReg = proto.maxReg
+  local function ${v.wrapProto}(${L.proto}, ${L.upvals})
+    local ${L.K} = ${L.proto}[${S.K}]
+    local ${L.cOp} = ${L.proto}[${S.cOp}]
+    local ${L.cA} = ${L.proto}[${S.cA}]
+    local ${L.cB} = ${L.proto}[${S.cB}]
+    local ${L.cC} = ${L.proto}[${S.cC}]
+    local ${L.protos} = ${L.proto}[${S.protos}]
+    local ${L.numParams} = ${L.proto}[${S.numParams}]
+    local ${L.isVararg} = ${L.proto}[${S.isVararg}]
+    local ${L.maxReg} = ${L.proto}[${S.maxReg}]
 
     return function(...)
-      local R = proto._p
-      if R then
-        proto._p = nil
+      local ${L.R} = ${L.proto}[${S.pool}]
+      if ${L.R} then
+        ${L.proto}[${S.pool}] = nil
       else
-        R = ${v.tcreate}(maxReg + 16)
+        ${L.R} = ${v.tcreate}(${L.maxReg} + 16)
       end
 
-      local varargs
-      local varargCount = 0
-      if not isVararg then
-        if numParams == 1 then
-          R[1] = ...
-        elseif numParams == 2 then
-          R[1], R[2] = ...
-        elseif numParams == 3 then
-          R[1], R[2], R[3] = ...
-        elseif numParams == 4 then
-          R[1], R[2], R[3], R[4] = ...
-        elseif numParams > 4 then
-          local args = ${v.tpack}(...)
-          for i = 1, numParams do R[i] = args[i] end
+      local ${L.varargs}
+      local ${L.varargCount} = 0
+      if not ${L.isVararg} then
+        if ${L.numParams} == 1 then
+          ${L.R}[1] = ...
+        elseif ${L.numParams} == 2 then
+          ${L.R}[1], ${L.R}[2] = ...
+        elseif ${L.numParams} == 3 then
+          ${L.R}[1], ${L.R}[2], ${L.R}[3] = ...
+        elseif ${L.numParams} == 4 then
+          ${L.R}[1], ${L.R}[2], ${L.R}[${3}], ${L.R}[4] = ...
+        elseif ${L.numParams} > 4 then
+          local ${L.args} = ${v.tpack}(...)
+          for ${L.i} = 1, ${L.numParams} do ${L.R}[${L.i}] = ${L.args}[${L.i}] end
         end
       else
-        local args = ${v.tpack}(...)
-        for i = 1, numParams do R[i] = args[i] end
-        varargCount = args.n - numParams
-        if varargCount < 0 then varargCount = 0 end
-        varargs = ${v.tcreate}(varargCount)
-        for i = 1, varargCount do
-          varargs[i] = args[numParams + i]
+        local ${L.args} = ${v.tpack}(...)
+        for ${L.i} = 1, ${L.numParams} do ${L.R}[${L.i}] = ${L.args}[${L.i}] end
+        ${L.varargCount} = ${L.args}.n - ${L.numParams}
+        if ${L.varargCount} < 0 then ${L.varargCount} = 0 end
+        ${L.varargs} = ${v.tcreate}(${L.varargCount})
+        for ${L.i} = 1, ${L.varargCount} do
+          ${L.varargs}[${L.i}] = ${L.args}[${L.numParams} + ${L.i}]
         end
       end
 
-      local pc = 1
-      local top = maxReg
+      local ${L.pc} = 1
+      local ${L.top} = ${L.maxReg}
       while true do
-        local opcode = cOp[pc]
-        local A = cA[pc]
-        local B = cB[pc]
-        local C = cC[pc]
-        pc = pc + 1
+        local ${L.op} = ${L.cOp}[${L.pc}]
+        local ${L.A} = ${L.cA}[${L.pc}]
+        local ${L.B} = ${L.cB}[${L.pc}]
+        local ${L.C} = ${L.cC}[${L.pc}]
+        ${L.pc} = ${L.pc} + 1
         ${dispatchCode}
       end
     end
@@ -543,8 +714,8 @@ end)(...)
       .trim();
   }
 
-  // Inject Base64 payload & alphabet AFTER minification so regex never corrupts them
   return output
-    .replace(PAYLOAD_TOKEN, () => encryptedB64)
-    .replace(ALPHA_TOKEN, () => 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/');
+    .replace(CHUNKS_TOKEN, () => chunksLua)
+    .replace(ORDER_TOKEN, () => orderLua)
+    .replace(ALPHA_BYTES_TOKEN, () => alphaBytesLua);
 }
