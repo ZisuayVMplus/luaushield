@@ -13,13 +13,16 @@ export const OP_NAMES = [
   'SETUPVAL',
   'GETGLOBAL',
   'SETGLOBAL',
+  'GETGFIELD',
   'NEWTABLE',
   'GETTABLE',
   'SETTABLE',
   'GETFIELD',
   'SETFIELD',
+  'SETFIELDK',
   'SETLIST',
   'SELF',
+  'SELFCALL0',
   'ADD',
   'SUB',
   'MUL',
@@ -67,18 +70,18 @@ export const OP_NAMES = [
   'FORGLOOP',
 ];
 
-const POLY_OPS_NORMAL = ['LOADK', 'MOVE', 'CALL', 'JMP'];
+const POLY_OPS_NORMAL = ['LOADK', 'MOVE', 'GETGFIELD', 'CALL', 'JMP'];
 
 const POLY_OPS_HEAVY = [
-  'LOADK', 'MOVE', 'GETGLOBAL', 'GETFIELD', 'SETFIELD',
-  'SELF', 'ADD', 'SUB', 'MUL', 'ADDK', 'MULK',
+  'LOADK', 'MOVE', 'GETGLOBAL', 'GETGFIELD', 'GETFIELD', 'SETFIELD', 'SETFIELDK',
+  'SELF', 'SELFCALL0', 'ADD', 'SUB', 'MUL', 'ADDK', 'MULK',
   'JMP', 'JMPF', 'CALL', 'RETURN',
 ];
 
 const POLY_OPS_MAX = [
-  'LOADK', 'MOVE', 'GETUPVAL', 'GETGLOBAL', 'SETGLOBAL',
-  'GETFIELD', 'SETFIELD', 'GETTABLE', 'SETTABLE', 'NEWTABLE',
-  'SELF', 'ADD', 'SUB', 'MUL', 'DIV', 'MOD', 'ADDK', 'SUBK', 'MULK',
+  'LOADK', 'MOVE', 'GETUPVAL', 'GETGLOBAL', 'SETGLOBAL', 'GETGFIELD',
+  'GETFIELD', 'SETFIELD', 'SETFIELDK', 'GETTABLE', 'SETTABLE', 'NEWTABLE',
+  'SELF', 'SELFCALL0', 'ADD', 'SUB', 'MUL', 'DIV', 'MOD', 'ADDK', 'SUBK', 'MULK',
   'CONCAT', 'EQ', 'NEQ', 'LT', 'LE', 'JMP', 'JMPF', 'JMPT',
   'CALL', 'CALL1', 'CALLUV1', 'RETURN',
 ];
@@ -189,13 +192,29 @@ export function createBuildLayout(rawDensity = 'heavy') {
   for (const name of OP_NAMES) {
     opAliases[name] = [];
     const baseIdx = allSlots.length;
-    allSlots.push({ slotIndex: baseIdx, kind: 'real', name, variant: 0, id: -1, weight: 0 });
+    allSlots.push({
+      slotIndex: baseIdx,
+      kind: 'real',
+      name,
+      variant: 0,
+      id: -1,
+      weight: 0,
+      perm: shuffleArray([0, 1, 2]),
+    });
     opAliases[name].push(baseIdx);
 
     if (polySet.has(name)) {
       for (let v = 1; v < profile.polyVariants; v++) {
         const idx = allSlots.length;
-        allSlots.push({ slotIndex: idx, kind: 'real', name, variant: v, id: -1, weight: 0 });
+        allSlots.push({
+          slotIndex: idx,
+          kind: 'real',
+          name,
+          variant: v,
+          id: -1,
+          weight: 0,
+          perm: shuffleArray([0, 1, 2]),
+        });
         opAliases[name].push(idx);
       }
     }
@@ -203,7 +222,15 @@ export function createBuildLayout(rawDensity = 'heavy') {
 
   for (let i = 0; i < profile.decoyOpCount; i++) {
     const idx = allSlots.length;
-    allSlots.push({ slotIndex: idx, kind: 'decoy', name: `DECOY_${i}`, variant: i, id: -1, weight: 0 });
+    allSlots.push({
+      slotIndex: idx,
+      kind: 'decoy',
+      name: `DECOY_${i}`,
+      variant: i,
+      id: -1,
+      weight: 0,
+      perm: shuffleArray([0, 1, 2]),
+    });
     decoySlots.push(idx);
   }
 
@@ -248,6 +275,7 @@ export function createBuildLayout(rawDensity = 'heavy') {
     'uv',
     'protos',
     'pool',
+    'pKey',
   ];
   const slotIndices = shuffleArray(slotNames.map((_, i) => i + 1));
   const protoSlots = {};
@@ -286,6 +314,16 @@ export function createBuildLayout(rawDensity = 'heavy') {
     hookA,
     hookB,
     hookExp: hookA ^ hookB,
+    tampKeys: [
+      crypto.randomInt(17, 120),
+      crypto.randomInt(17, 120),
+      crypto.randomInt(17, 120),
+      crypto.randomInt(17, 120),
+    ],
+    dynSalt: crypto.randomInt(12000, 58000),
+    csum1: 0,
+    csum2: 0,
+    dynKVal: 0,
     xorKey: crypto.randomInt(17, 251),
     iv: crypto.randomInt(11, 245),
     stepMul: 2 * crypto.randomInt(3, 120) + 1,
@@ -319,7 +357,6 @@ export function finalizeOpcodeLayout(buildLayout, mainProto) {
   const hotCount = Math.min(hotCandidates.length, 18);
   const hotSet = new Set(hotCandidates.slice(0, hotCount));
 
-  // Shuffle within hot tier and cold tier independently
   const hotTier = shuffleArray(Array.from(hotSet));
   const coldTier = shuffleArray(shuffled.filter((s) => !hotSet.has(s)));
 
