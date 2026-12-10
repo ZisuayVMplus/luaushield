@@ -3,6 +3,9 @@ import crypto from 'node:crypto';
 const DEFAULT_WATERMARK = '-- This file was protected using LuauShield Obfuscator v2.0';
 const DEFAULT_ERROR_TAG = 'LSH';
 
+// Expected Luau debug.info(cFn, "s") signature for "[C]" (bytes 91, 67, 93 + length 3 << 24)
+const C_CLOSURE_SIG = ((91 * 65536 + 67 * 256 + 93) ^ (3 << 24)) >>> 0;
+
 const LUA_KEYWORDS = new Set([
   'and', 'break', 'do', 'else', 'elseif', 'end', 'false', 'for',
   'function', 'if', 'in', 'local', 'nil', 'not', 'or', 'repeat',
@@ -27,9 +30,6 @@ function shuffleArray(arr) {
   return copy;
 }
 
-/**
- * Generates short 1-char or 2-char Luraph-style identifiers (e.g. T, I, rP, Ms, Fs).
- */
 function createShortIdentPool(preferPairs = false) {
   const singles = shuffleArray(SINGLE_CHARS);
   const pairs = [];
@@ -49,9 +49,6 @@ function createShortIdentPool(preferPairs = false) {
   };
 }
 
-/**
- * Safe signed subtraction so subtracting a negative number never produces `--` (Lua comment).
- */
 function signedSub(n) {
   return n >= 0 ? `-${n}` : `+${-n}`;
 }
@@ -95,12 +92,11 @@ export function buildLuauVmWrapper(encryptedB85, buildLayout, options = {}) {
   const profile = buildLayout.profile;
   const keyName = createShortIdentPool(true);
 
-  // Allocate shuffled numeric keys (0..127) inside the central table T
+  // Shuffled numeric slots (0..127) inside the central table T
   const numPool = shuffleArray(Array.from({ length: 128 }, (_, i) => i));
   let numCursor = 0;
   const nextNumKey = () => numPool[numCursor++];
 
-  // Real Luau stdlib API slots
   const K = {
     bxor: nextNumKey(),
     band: nextNumKey(),
@@ -131,7 +127,7 @@ export function buildLuauVmWrapper(encryptedB85, buildLayout, options = {}) {
     error: nextNumKey(),
     dbgInfo: nextNumKey(),
     env: nextNumKey(),
-    // Internal VM & loader functions stored at numeric slots (like Luraph [38], [77])
+    // Internal VM, loader, & data-flow integrity helpers at shuffled numeric slots
     wrapProto: nextNumKey(),
     decodeB85: nextNumKey(),
     readByte: nextNumKey(),
@@ -141,6 +137,8 @@ export function buildLuauVmWrapper(encryptedB85, buildLayout, options = {}) {
     decStr: nextNumKey(),
     readProto: nextNumKey(),
     errHandler: nextNumKey(),
+    mixWord: nextNumKey(),
+    probeSig: nextNumKey(),
   };
 
   // Short string keys on central table T
@@ -158,35 +156,33 @@ export function buildLuauVmWrapper(encryptedB85, buildLayout, options = {}) {
     decoy3: keyName(),
   };
 
-  // Loader state slots inside T[F.M]
-  const M_PAYLOAD = 1;
-  const M_B85MAP = 2;
-  const M_BYTES = 3;
-  const M_RAWLEN = 4;
-  const M_INVSBOX = 5;
-  const M_DISPMASK = 6;
-  const M_ARGKEY = 7;
-  const M_POS = 8;
-  const M_MAIN = 9;
-  const M_SBOX = 10;
-  const M_RC4 = 11;
-  const M_STRKEY = 12;
-  const M_VKEY = 13;
+  // Shuffled loader state slots inside T[F.M] per build (no fixed u[6]/u[7]/u[12]/u[13] pattern)
+  const mSlotNames = [
+    'payload', 'b85map', 'bytes', 'rawlen', 'invSbox',
+    'dispMask', 'argKey', 'pos', 'main', 'sbox',
+    'rc4', 'strKey', 'vKey', 'hash', 'pmix', 'schar',
+  ];
+  const mSlotNums = shuffleArray(mSlotNames.map((_, idx) => idx + 1));
+  const MS = {};
+  mSlotNames.forEach((name, idx) => {
+    MS[name] = mSlotNums[idx];
+  });
 
-  // Build VM closure factory T[K.wrapProto] with strictly 1-char locals (reused across all handlers)
+  // Masked fallback signature for environments without debug.info or antiTamper: false
+  const sigMask = crypto.randomInt(0x100000, 0x7fffffff);
+  const sigEnc = (C_CLOSURE_SIG ^ sigMask) >>> 0;
+
+  // VM closure factory T[K.wrapProto] with strictly 1-char locals (reused across all handlers)
   const vmId = createShortIdentPool(false);
   const L = {
     T: vmId(), proto: vmId(), upvals: vmId(),
-    // Cached hot APIs
     bxor: vmId(), band: vmId(), rshift: vmId(), lshift: vmId(),
     tunpack: vmId(), tpack: vmId(), tcreate: vmId(), mfloor: vmId(),
     tonum: vmId(), tostr: vmId(), type: vmId(), getmt: vmId(),
     next: vmId(), env: vmId(), wrapFn: vmId(), M: vmId(),
-    // Cached prototype fields
     K: vmId(), pKey: vmId(),
     c0: vmId(), c1: vmId(), c2: vmId(), c3: vmId(),
     protos: vmId(), numParams: vmId(), isVararg: vmId(), maxReg: vmId(), entryVm: vmId(),
-    // Per-call execution frame locals (ZERO locals inside dispatch trees)
     R: vmId(), varargs: vmId(), varargCount: vmId(), args: vmId(),
     pc: vmId(), top: vmId(), vm: vmId(), vk: vmId(),
     op: vmId(), A: vmId(), B: vmId(), C: vmId(),
@@ -254,7 +250,7 @@ export function buildLuauVmWrapper(encryptedB85, buildLayout, options = {}) {
         if (ver === 1) return `${L.pc}=${sB};${L.vm}=${sA};break;`;
         return `${L.vm}=${sA};${L.pc}=${sB};break;`;
 
-      // Direct Builtin Global Loaders (Luraph-style, zero constant pool trace)
+      // Direct Builtin Global Loaders
       case 'LOAD_GAME': return `${L.R}[${sA}]=game;`;
       case 'LOAD_WS': return `${L.R}[${sA}]=workspace;`;
       case 'LOAD_INST': return `${L.R}[${sA}]=Instance;`;
@@ -475,7 +471,7 @@ export function buildLuauVmWrapper(encryptedB85, buildLayout, options = {}) {
       case 'FORLOOP':
         return `${L.t1}=${L.R}[${sA}+2];${L.t2}=${L.R}[${sA}]+${L.t1};${L.R}[${sA}]=${L.t2};if(${L.t1}>=0 and ${L.t2}<=${L.R}[${sA}+1])or(${L.t1}<0 and ${L.t2}>=${L.R}[${sA}+1])then ${L.R}[${sA}+3]=${L.t2};${L.pc}=${sB};end;`;
       case 'FORGPREP':
-        return `if ${L.type}(${L.R}[${sA}])=="table" then ${L.t1}=${L.getmt}(${L.R}[${sA}]);if ${L.type}(${L.t1})=="table" and ${L.t1}.__iter then ${L.R}[${sA}],${L.R}[${sA}+1],${L.R}[${sA}+2]=${L.t1}.__iter(${L.R}[${sA}]);elseif not(${L.type}(${L.t1})=="table" and ${L.t1}.__call)then ${L.R}[${sA}+1]=${L.R}[${sA}];${L.R}[${sA}]=${L.next};${L.R}[${sA}+2]=nil;end;end;${L.pc}=${sB};`;
+        return `if ${L.type}(${L.R}[${sA}])==${L.type}(${L.R})then ${L.t1}=${L.getmt}(${L.R}[${sA}]);if ${L.type}(${L.t1})==${L.type}(${L.R})and ${L.t1}.__iter then ${L.R}[${sA}],${L.R}[${sA}+1],${L.R}[${sA}+2]=${L.t1}.__iter(${L.R}[${sA}]);elseif not(${L.type}(${L.t1})==${L.type}(${L.R})and ${L.t1}.__call)then ${L.R}[${sA}+1]=${L.R}[${sA}];${L.R}[${sA}]=${L.next};${L.R}[${sA}+2]=nil;end;end;${L.pc}=${sB};`;
       case 'FORGLOOP':
         return `${L.t1}=${L.tpack}(${L.R}[${sA}](${L.R}[${sA}+1],${L.R}[${sA}+2]));if ${L.t1}[1]~=nil then ${L.R}[${sA}+2]=${L.t1}[1];for ${L.i}=1,${sC} do ${L.R}[${sA}+2+${L.i}]=${L.t1}[${L.i}];end;${L.pc}=${sB};end;`;
       default:
@@ -514,17 +510,18 @@ export function buildLuauVmWrapper(encryptedB85, buildLayout, options = {}) {
     return buildSubtree(0, sortedSlots.length - 1);
   }
 
-  const bankLoopLua = shuffleArray(buildLayout.vmBanks)
-    .map((bank, idx) => {
-      const opCol = cCols[bank.colPerm[0]];
-      const p0Col = cCols[bank.colPerm[1]];
-      const p1Col = cCols[bank.colPerm[2]];
-      const p2Col = cCols[bank.colPerm[3]];
-      const tree = buildBankDispatchTree(bank);
-      const kw = idx === 0 ? 'if' : 'elseif';
-      return `${kw} ${L.vm}==${bank.stateId} then while true do ${L.op}=${opCol}[${L.pc}];if ${L.op}==nil then return;end;${L.A}=${p0Col}[${L.pc}];${L.B}=${p1Col}[${L.pc}];${L.C}=${p2Col}[${L.pc}];${L.pc}=${L.pc}+1;${tree}end;`;
-    })
-    .join('') + 'else return;end;';
+  const bankLoopLua =
+    shuffleArray(buildLayout.vmBanks)
+      .map((bank, idx) => {
+        const opCol = cCols[bank.colPerm[0]];
+        const p0Col = cCols[bank.colPerm[1]];
+        const p1Col = cCols[bank.colPerm[2]];
+        const p2Col = cCols[bank.colPerm[3]];
+        const tree = buildBankDispatchTree(bank);
+        const kw = idx === 0 ? 'if' : 'elseif';
+        return `${kw} ${L.vm}==${bank.stateId} then while true do ${L.op}=${opCol}[${L.pc}];if ${L.op}==nil then return;end;${L.A}=${p0Col}[${L.pc}];${L.B}=${p1Col}[${L.pc}];${L.C}=${p2Col}[${L.pc}];${L.pc}=${L.pc}+1;${tree}end;`;
+      })
+      .join('') + 'else return;end;';
 
   const wrapProtoFnLua = [
     `function(${L.T},${L.proto},${L.upvals})`,
@@ -534,7 +531,7 @@ export function buildLuauVmWrapper(encryptedB85, buildLayout, options = {}) {
     `local ${L.R}=${L.tcreate}(${L.maxReg}+4);`,
     `local ${L.args},${L.varargs};`,
     `local ${L.varargCount},${L.pc},${L.top},${L.vm}=0,1,0,${L.entryVm};`,
-    `local ${L.vk}=${L.bxor}(${L.M}[${M_VKEY}],(${L.pKey}*${buildLayout.vkInitMul})%536870912);`,
+    `local ${L.vk}=${L.bxor}(${L.M}[${MS.vKey}],(${L.pKey}*${buildLayout.vkInitMul})%536870912);`,
     `local ${L.op},${L.A},${L.B},${L.C},${L.i},${L.t1},${L.t2},${L.t3},${L.t4};`,
     `if ${L.numParams}>0 or ${L.isVararg}~=0 then `,
     `${L.args}=${L.tpack}(...);`,
@@ -573,9 +570,9 @@ export function buildLuauVmWrapper(encryptedB85, buildLayout, options = {}) {
     .join(',')}}`;
   const { tags } = buildLayout;
 
-  // Randomized CFF state IDs (10 real + decoyCffStates)
+  // 13 real CFF states (checksum & key derivation split across 4 distinct stages) + decoy states
   const decoyCffCount = profile.decoyCffStates ?? 3;
-  const totalStates = 10 + decoyCffCount;
+  const totalStates = 13 + decoyCffCount;
   const uniqueStates = [];
   while (uniqueStates.length < totalStates) {
     const candidate = crypto.randomInt(11, 189);
@@ -588,33 +585,40 @@ export function buildLuauVmWrapper(encryptedB85, buildLayout, options = {}) {
     ST_BUILD_SBOX,
     ST_RC4_KSA,
     ST_DECRYPT,
-    ST_CHECKSUM,
+    ST_ARX_LOOP,
+    ST_ARX_FIN,
+    ST_PROBE_C,
     ST_DESERIALIZE,
+    ST_FINAL_KEYS,
     ST_CLEANUP,
     ST_DONE,
     ...DECOY_STATES
   ] = uniqueStates;
 
-  const charProbe = crypto.randomInt(65, 120);
-
-  // Build outlined CFF methods on T (each method uses its own fresh 1-char locals)
   function makeCffCases() {
     const lp = createShortIdentPool(false);
     const T = lp(), st = lp(), M = lp();
     const c1 = lp(), c2 = lp(), c3 = lp(), c4 = lp(), c5 = lp(), c6 = lp(), cI = lp(), cJ = lp();
 
-    const antiTamperLua =
+    const reassembleMacroLine = hasMacro
+      ? `${M}[${MS.payload}]=${T}[${K.sgsub}](${T}[${K.tconcat}](${c3}),${T}.${F.macroPat},${T}.${F.macroDict});`
+      : `${M}[${MS.payload}]=${T}[${K.tconcat}](${c3});`;
+
+    const cClosureProbeLua =
       options.antiTamper !== false
         ? [
-            `${c3}=0;`,
-            `if ${T}[${K.bxor}](${T}[${K.bxor}](${buildLayout.hookA},${buildLayout.hookB}),${buildLayout.hookExp})~=0 or ${T}[${K.sbyte}](${T}[${K.schar}](${charProbe}))~=${charProbe} then ${c3}=${buildLayout.hookBadDelta};end;`,
-            `if ${T}[${K.dbgInfo}] then if ${T}[${K.dbgInfo}](${T}[${K.bxor}],"s")~="[C]" or ${T}[${K.dbgInfo}](${T}[${K.schar}],"s")~="[C]" or ${T}[${K.dbgInfo}](${T}[${K.sbyte}],"s")~="[C]" or ${T}[${K.dbgInfo}](${T}[${K.tconcat}],"s")~="[C]" or ${T}[${K.dbgInfo}](${T}[${K.breadu8}],"s")~="[C]" then ${c3}=${T}[${K.bxor}](${c3},${buildLayout.hookBadDelta});end;end;`,
+            `${c3}=${M}[${MS.schar}];${M}[${MS.schar}]=nil;`,
+            `${c2}=${T}[${K.mixWord}](${T},${c2},${T}[${K.probeSig}](${T},${T}[${K.bxor}],${c3}));`,
+            `${c2}=${T}[${K.mixWord}](${T},${c2},${T}[${K.probeSig}](${T},${T}[${K.breadu8}],${c3}));`,
+            `${c2}=${T}[${K.mixWord}](${T},${c2},${T}[${K.probeSig}](${T},${T}[${K.sbyte}],${c3}));`,
           ].join('')
-        : `${c3}=0;`;
-
-    const reassembleMacroLine = hasMacro
-      ? `${M}[${M_PAYLOAD}]=${T}[${K.sgsub}](${T}[${K.tconcat}](${c3}),${T}.${F.macroPat},${T}.${F.macroDict});`
-      : `${M}[${M_PAYLOAD}]=${T}[${K.tconcat}](${c3});`;
+        : [
+            `${M}[${MS.schar}]=nil;`,
+            `${c3}=${T}[${K.bxor}](${sigEnc},${sigMask});`,
+            `${c2}=${T}[${K.mixWord}](${T},${c2},${c3});`,
+            `${c2}=${T}[${K.mixWord}](${T},${c2},${c3});`,
+            `${c2}=${T}[${K.mixWord}](${T},${c2},${c3});`,
+          ].join('');
 
     const realCases = [
       {
@@ -623,42 +627,54 @@ export function buildLuauVmWrapper(encryptedB85, buildLayout, options = {}) {
       },
       {
         id: ST_B85MAP,
-        body: `${c1}=${T}.${F.alpha};${c2}=${T}[${K.tcreate}](256);for ${cI}=1,85 do ${c2}[${T}[${K.bxor}](${c1}[${cI}],${buildLayout.alphaXorKey})]=${cI}-1;end;${T}[${K.tclear}](${c1});${T}.${F.alpha}=nil;${M}[${M_B85MAP}]=${c2};return ${ST_DECODE_B85};`,
+        body: `${c1}=${T}.${F.alpha};${c2}=${T}[${K.tcreate}](256);for ${cI}=1,85 do ${c2}[${T}[${K.bxor}](${c1}[${cI}],${buildLayout.alphaXorKey})]=${cI}-1;end;${T}[${K.tclear}](${c1});${T}.${F.alpha}=nil;${M}[${MS.b85map}]=${c2};return ${ST_DECODE_B85};`,
       },
       {
         id: ST_DECODE_B85,
-        body: `${c1},${c2}=${T}[${K.decodeB85}](${T},${M}[${M_PAYLOAD}],${M}[${M_B85MAP}]);${M}[${M_BYTES}]=${c1};${M}[${M_RAWLEN}]=${c2};${M}[${M_PAYLOAD}]=nil;${T}[${K.tclear}](${M}[${M_B85MAP}]);return ${ST_BUILD_SBOX};`,
+        body: `${c1},${c2}=${T}[${K.decodeB85}](${T},${M}[${MS.payload}],${M}[${MS.b85map}]);${M}[${MS.bytes}]=${c1};${M}[${MS.rawlen}]=${c2};${M}[${MS.payload}]=nil;${T}[${K.tclear}](${M}[${MS.b85map}]);return ${ST_BUILD_SBOX};`,
       },
       {
         id: ST_BUILD_SBOX,
-        body: `${c1}=${T}[${K.tcreate}](256);for ${cI}=0,255 do ${c1}[${cI}]=${cI};end;${c2}=${buildLayout.sboxSeed};for ${cI}=255,1,-1 do ${c2}=(${c2}*${buildLayout.sboxMul}+${buildLayout.sboxInc})%4294967296;${cJ}=${c2}%(${cI}+1);${c1}[${cI}],${c1}[${cJ}]=${c1}[${cJ}],${c1}[${cI}];end;${c3}=${T}[${K.tcreate}](256);for ${cI}=0,255 do ${c3}[${c1}[${cI}]]=${cI};end;${M}[${M_SBOX}]=${c1};${M}[${M_INVSBOX}]=${c3};return ${ST_RC4_KSA};`,
+        body: `${c1}=${T}[${K.tcreate}](256);for ${cI}=0,255 do ${c1}[${cI}]=${cI};end;${c2}=${buildLayout.sboxSeed};for ${cI}=255,1,-1 do ${c2}=(${c2}*${buildLayout.sboxMul}+${buildLayout.sboxInc})%4294967296;${cJ}=${c2}%(${cI}+1);${c1}[${cI}],${c1}[${cJ}]=${c1}[${cJ}],${c1}[${cI}];end;${c3}=${T}[${K.tcreate}](256);for ${cI}=0,255 do ${c3}[${c1}[${cI}]]=${cI};end;${M}[${MS.sbox}]=${c1};${M}[${MS.invSbox}]=${c3};return ${ST_RC4_KSA};`,
       },
       {
         id: ST_RC4_KSA,
-        body: `${c1}=${T}.${F.rc4k};${c2}=${T}[${K.tcreate}](256);for ${cI}=0,255 do ${c2}[${cI}]=${cI};end;${cJ}=0;for ${cI}=0,255 do ${cJ}=(${cJ}+${c2}[${cI}]+${T}[${K.bxor}](${c1}[(${cI}%#${c1})+1],${buildLayout.rc4KeyXor}))%256;${c2}[${cI}],${c2}[${cJ}]=${c2}[${cJ}],${c2}[${cI}];end;${M}[${M_RC4}]=${c2};${T}[${K.tclear}](${c1});${T}.${F.rc4k}=nil;return ${ST_DECRYPT};`,
+        body: `${c1}=${T}.${F.rc4k};${c2}=${T}[${K.tcreate}](256);for ${cI}=0,255 do ${c2}[${cI}]=${cI};end;${cJ}=0;for ${cI}=0,255 do ${cJ}=(${cJ}+${c2}[${cI}]+${T}[${K.bxor}](${c1}[(${cI}%#${c1})+1],${buildLayout.rc4KeyXor}))%256;${c2}[${cI}],${c2}[${cJ}]=${c2}[${cJ}],${c2}[${cI}];end;${M}[${MS.rc4}]=${c2};${T}[${K.tclear}](${c1});${T}.${F.rc4k}=nil;return ${ST_DECRYPT};`,
       },
       {
         id: ST_DECRYPT,
-        body: `${c1}=${M}[${M_BYTES}];${c2}=${M}[${M_RC4}];${c3}=${M}[${M_INVSBOX}];${cI}=0;${cJ}=0;${c4}=${buildLayout.iv};for ${c5}=0,${M}[${M_RAWLEN}]-1 do ${cI}=(${cI}+1)%256;${cJ}=(${cJ}+${c2}[${cI}])%256;${c2}[${cI}],${c2}[${cJ}]=${c2}[${cJ}],${c2}[${cI}];${c6}=${T}[${K.breadu8}](${c1},${c5});${T}[${K.bwriteu8}](${c1},${c5},${c3}[${T}[${K.bxor}](${c6},${c2}[(${c2}[${cI}]+${c2}[${cJ}])%256],${buildLayout.xorKey},${c4},(${c5}*${buildLayout.stepMul})%256)]);${c4}=${c6};end;return ${ST_CHECKSUM};`,
+        body: `${c1}=${M}[${MS.bytes}];${c2}=${M}[${MS.rc4}];${c3}=${M}[${MS.invSbox}];${cI}=0;${cJ}=0;${c4}=${buildLayout.iv};for ${c5}=0,${M}[${MS.rawlen}]-1 do ${cI}=(${cI}+1)%256;${cJ}=(${cJ}+${c2}[${cI}])%256;${c2}[${cI}],${c2}[${cJ}]=${c2}[${cJ}],${c2}[${cI}];${c6}=${T}[${K.breadu8}](${c1},${c5});${T}[${K.bwriteu8}](${c1},${c5},${c3}[${T}[${K.bxor}](${c6},${c2}[(${c2}[${cI}]+${c2}[${cJ}])%256],${buildLayout.xorKey},${c4},(${c5}*${buildLayout.stepMul})%256)]);${c4}=${c6};end;return ${ST_ARX_LOOP};`,
       },
       {
-        id: ST_CHECKSUM,
-        body: `${c1}=${M}[${M_BYTES}];${c2}=${buildLayout.arxSeed};for ${cI}=0,${M}[${M_RAWLEN}]-1 do ${cJ}=(${T}[${K.breadu8}](${c1},${cI})+((${cI}*13)%256))%256;${c2}=${T}[${K.bxor}](${c2},${cJ});${c2}=(${c2}*${buildLayout.arxMul})%4294967296;${c2}=(${c2}+${buildLayout.arxAdd})%4294967296;${c2}=${T}[${K.lrotate}](${c2},${buildLayout.arxRot1});end;${c2}=${T}[${K.bxor}](${c2},${T}[${K.rshift}](${c2},${buildLayout.arxShift2}));${c2}=(${c2}*${buildLayout.arxMul})%4294967296;${c2}=${T}[${K.bxor}](${c2},${buildLayout.arxFinalWord});if ${c2}==0 then ${c2}=${buildLayout.arxFallback};end;${antiTamperLua}${c2}=${T}[${K.bxor}](${c2},${buildLayout.hookToken},${c3});${M}[${M_DISPMASK}]=${T}[${K.bxor}](${buildLayout.storedDispMask},${T}[${K.band}](${c2},255));${M}[${M_ARGKEY}]=${T}[${K.bxor}](${buildLayout.storedArgKey},${T}[${K.band}](${T}[${K.rshift}](${c2},8),255));${M}[${M_STRKEY}]=${T}[${K.bxor}](${buildLayout.storedStrKey},${T}[${K.band}](${T}[${K.rshift}](${c2},16),255));${M}[${M_VKEY}]=${T}[${K.band}](${T}[${K.bxor}](${buildLayout.storedVKey},${c2}),536870911);${M}[${M_POS}]=0;return ${ST_DESERIALIZE};`,
+        id: ST_ARX_LOOP,
+        body: `${c1}=${M}[${MS.bytes}];${c2}=${buildLayout.arxSeed};for ${cI}=0,${M}[${MS.rawlen}]-1 do ${cJ}=(${T}[${K.breadu8}](${c1},${cI})+((${cI}*13)%256))%256;${c2}=${T}[${K.bxor}](${c2},${cJ});${c2}=(${c2}*${buildLayout.arxMul})%4294967296;${c2}=(${c2}+${buildLayout.arxAdd})%4294967296;${c2}=${T}[${K.lrotate}](${c2},${buildLayout.arxRot1});end;${M}[${MS.hash}]=${c2};return ${ST_ARX_FIN};`,
+      },
+      {
+        id: ST_ARX_FIN,
+        body: `${c2}=${M}[${MS.hash}];${c2}=${T}[${K.bxor}](${c2},${T}[${K.rshift}](${c2},${buildLayout.arxShift2}));${c2}=(${c2}*${buildLayout.arxMul})%4294967296;${c2}=${T}[${K.bxor}](${c2},${buildLayout.arxFinalWord});if ${c2}==0 then ${c2}=${buildLayout.arxFallback};end;${M}[${MS.schar}]=${T}[${K.schar}](${T}[${K.bxor}](${T}[${K.band}](${c2},255),${buildLayout.arxSMask}));${c2}=${T}[${K.mixWord}](${T},${c2},${T}[${K.bxor}](${buildLayout.hookA},${buildLayout.hookB}));${c2}=${T}[${K.mixWord}](${T},${c2},${T}[${K.sbyte}](${T}[${K.schar}](${buildLayout.charProbe})));${M}[${MS.hash}]=${c2};return ${ST_PROBE_C};`,
+      },
+      {
+        id: ST_PROBE_C,
+        body: `${c2}=${M}[${MS.hash}];${cClosureProbeLua}${c2}=${T}[${K.bxor}](${c2},${buildLayout.hookToken});${M}[${MS.hash}]=${c2};${M}[${MS.dispMask}]=${T}[${K.bxor}](${buildLayout.storedDispMask},${T}[${K.band}](${c2},255));${M}[${MS.argKey}]=${T}[${K.bxor}](${buildLayout.storedArgKey},${T}[${K.band}](${T}[${K.rshift}](${c2},8),255));${M}[${MS.pos}]=0;${M}[${MS.pmix}]=${buildLayout.protoMixSeed};return ${ST_DESERIALIZE};`,
       },
       {
         id: ST_DESERIALIZE,
-        body: `${M}[${M_MAIN}]=${T}[${K.readProto}](${T});return ${ST_CLEANUP};`,
+        body: `${M}[${MS.main}]=${T}[${K.readProto}](${T});return ${ST_FINAL_KEYS};`,
+      },
+      {
+        id: ST_FINAL_KEYS,
+        body: `${c2}=${T}[${K.bxor}](${M}[${MS.hash}],${M}[${MS.pmix}]);${M}[${MS.strKey}]=${T}[${K.bxor}](${buildLayout.storedStrKey},${T}[${K.band}](${T}[${K.rshift}](${c2},16),255));${M}[${MS.vKey}]=${T}[${K.band}](${T}[${K.bxor}](${buildLayout.storedVKey},${c2}),536870911);${M}[${MS.hash}]=nil;${M}[${MS.pmix}]=nil;return ${ST_CLEANUP};`,
       },
       {
         id: ST_CLEANUP,
-        body: `${T}[${K.bfill}](${M}[${M_BYTES}],0,0);${M}[${M_BYTES}]=nil;${T}[${K.tclear}](${M}[${M_SBOX}]);${T}[${K.tclear}](${M}[${M_INVSBOX}]);${T}[${K.tclear}](${M}[${M_RC4}]);${hasMacro ? `${T}.${F.macroDict}=nil;` : ''}return ${ST_DONE};`,
+        body: `${T}[${K.bfill}](${M}[${MS.bytes}],0,0);${M}[${MS.bytes}]=nil;${T}[${K.tclear}](${M}[${MS.sbox}]);${T}[${K.tclear}](${M}[${MS.invSbox}]);${T}[${K.tclear}](${M}[${MS.rc4}]);${hasMacro ? `${T}.${F.macroDict}=nil;` : ''}return ${ST_DONE};`,
       },
     ];
 
     const decoyTemplates = [
       (nextSt) => `${c2}=${crypto.randomInt(17, 241)};for ${cI}=1,16 do ${c2}=${T}[${K.bxor}](${c2},${cI});end;return ${nextSt};`,
       (nextSt) => `${c3}=${T}[${K.tcreate}](16);for ${cI}=1,16 do ${c3}[${cI}]=(${cI}*${crypto.randomInt(3, 97)})%256;end;${T}[${K.tclear}](${c3});return ${nextSt};`,
-      (nextSt) => `${c4}=${T}[${K.bxor}](${M}[${M_DISPMASK}] or 0,${crypto.randomInt(11, 250)});${M}[${M_POS}]=${c4}%32;return ${nextSt};`,
+      (nextSt) => `${c4}=${T}[${K.bxor}](${M}[${MS.dispMask}] or 0,${crypto.randomInt(11, 250)});${M}[${MS.pos}]=${c4}%32;return ${nextSt};`,
     ];
 
     const decoyCases = DECOY_STATES.map((stId, idx) => ({
@@ -704,7 +720,19 @@ export function buildLuauVmWrapper(encryptedB85, buildLayout, options = {}) {
     return `if ${stVar}<=${pivot} then ${left}else ${right}end;`;
   }
 
-  // Standalone internal functions with short 1-char local pools
+  // Standalone internal helpers with fresh 1-char local pools
+  const mixWordLua = (() => {
+    const p = createShortIdentPool(false);
+    const T = p(), h = p(), w = p();
+    return `function(${T},${h},${w})${h}=${T}[${K.bxor}](${h},${w});${h}=(${h}*${buildLayout.arxMul})%4294967296;return ${T}[${K.lrotate}](${h},${buildLayout.arxRot1});end`;
+  })();
+
+  const probeSigLua = (() => {
+    const p = createShortIdentPool(false);
+    const T = p(), fn = p(), sc = p(), d = p(), s = p(), b1 = p(), b2 = p(), b3 = p();
+    return `function(${T},${fn},${sc})local ${d}=${T}[${K.dbgInfo}];if not ${d} then return ${T}[${K.bxor}](${sigEnc},${sigMask});end;local ${s}=${d}(${fn},${sc});if ${T}[${K.type}](${s})~=${T}[${K.type}](${sc})then return 0;end;local ${b1},${b2},${b3}=${T}[${K.sbyte}](${s},1,3);return ${T}[${K.bxor}]((${b1} or 0)*65536+(${b2} or 0)*256+(${b3} or 0),${T}[${K.lshift}](#${s},24));end`;
+  })();
+
   const decodeB85Lua = (() => {
     const p = createShortIdentPool(false);
     const T = p(), s = p(), mp = p(), ln = p(), out = p(), ix = p(), i = p();
@@ -715,7 +743,7 @@ export function buildLuauVmWrapper(encryptedB85, buildLayout, options = {}) {
   const readByteLua = (() => {
     const p = createShortIdentPool(false);
     const T = p(), m = p(), pos = p();
-    return `function(${T})local ${m}=${T}.${F.M};local ${pos}=${m}[${M_POS}];${m}[${M_POS}]=${pos}+1;return ${T}[${K.breadu8}](${m}[${M_BYTES}],${pos});end`;
+    return `function(${T})local ${m}=${T}.${F.M};local ${pos}=${m}[${MS.pos}];${m}[${MS.pos}]=${pos}+1;return ${T}[${K.breadu8}](${m}[${MS.bytes}],${pos});end`;
   })();
 
   const readVarUintLua = (() => {
@@ -733,14 +761,14 @@ export function buildLuauVmWrapper(encryptedB85, buildLayout, options = {}) {
   const readF64Lua = (() => {
     const p = createShortIdentPool(false);
     const T = p(), m = p(), pos = p();
-    return `function(${T})local ${m}=${T}.${F.M};local ${pos}=${m}[${M_POS}];${m}[${M_POS}]=${pos}+8;return ${T}[${K.breadf64}](${m}[${M_BYTES}],${pos});end`;
+    return `function(${T})local ${m}=${T}.${F.M};local ${pos}=${m}[${MS.pos}];${m}[${MS.pos}]=${pos}+8;return ${T}[${K.breadf64}](${m}[${MS.bytes}],${pos});end`;
   })();
 
   const decStrLua = (() => {
     const p = createShortIdentPool(false);
     const T = p(), kTbl = p(), ksTbl = p(), pk = p(), idx = p();
     const raw = p(), n = p(), buf = p(), base = p(), j = p(), res = p();
-    return `function(${T},${kTbl},${ksTbl},${pk},${idx})local ${raw}=${ksTbl}[${idx}];if ${raw} then local ${n}=#${raw};local ${buf}=${T}[${K.tcreate}](${n});local ${base}=${T}.${F.M}[${M_STRKEY}]+${pk}+${idx}*${buildLayout.strIdxStep};for ${j}=1,${n} do ${buf}[${j}]=${T}[${K.schar}](${T}[${K.bxor}](${raw}[${j}],(${base}+(${j}-1)*${buildLayout.strPosStep})%256));end;local ${res}=${T}[${K.tconcat}](${buf});${kTbl}[${idx}]=${res};${ksTbl}[${idx}]=nil;${T}[${K.tclear}](${raw});return ${res};end;return nil;end`;
+    return `function(${T},${kTbl},${ksTbl},${pk},${idx})local ${raw}=${ksTbl}[${idx}];if ${raw} then local ${n}=#${raw};local ${buf}=${T}[${K.tcreate}](${n});local ${base}=${T}.${F.M}[${MS.strKey}]+${pk}+${idx}*${buildLayout.strIdxStep};for ${j}=1,${n} do ${buf}[${j}]=${T}[${K.schar}](${T}[${K.bxor}](${raw}[${j}],(${base}+(${j}-1)*${buildLayout.strPosStep})%256));end;local ${res}=${T}[${K.tconcat}](${buf});${kTbl}[${idx}]=${res};${ksTbl}[${idx}]=nil;${T}[${K.tclear}](${raw});return ${res};end;return nil;end`;
   })();
 
   const readProtoLua = (() => {
@@ -779,7 +807,10 @@ export function buildLuauVmWrapper(encryptedB85, buildLayout, options = {}) {
       })
       .join('');
 
-    return `function(${T})local ${out}=${T}[${K.tcreate}](13);local ${dm},${ak},${pk}=${T}.${F.M}[${M_DISPMASK}],${T}.${F.M}[${M_ARGKEY}],0;local ${kT},${ksT},${c0},${c1},${c2},${c3},${uv},${pr},${n},${i},${tg},${ln},${bf},${j},${ro};${headerPart}${sectionPart}return ${out};end`;
+    // Post-order prototype metadata fold into T[F.M][MS.pmix] (binds strKey & vKey to all protos)
+    const foldPart = `${n}=(${pk}*65537+#${out}[${S.c0}]*257+${out}[${S.maxReg}]*17+${out}[${S.numParams}])%4294967296;${i}=${T}[${K.bxor}](${T}.${F.M}[${MS.pmix}],${n});${T}.${F.M}[${MS.pmix}]=(${i}*${buildLayout.protoMixMul})%4294967296;`;
+
+    return `function(${T})local ${out}=${T}[${K.tcreate}](13);local ${dm},${ak},${pk}=${T}.${F.M}[${MS.dispMask}],${T}.${F.M}[${MS.argKey}],0;local ${kT},${ksT},${c0},${c1},${c2},${c3},${uv},${pr},${n},${i},${tg},${ln},${bf},${j},${ro};${headerPart}${sectionPart}${foldPart}return ${out};end`;
   })();
 
   const errorTag =
@@ -790,7 +821,7 @@ export function buildLuauVmWrapper(encryptedB85, buildLayout, options = {}) {
   const errHandlerLua = (() => {
     const p = createShortIdentPool(false);
     const T = p(), msg = p();
-    return `function(${T},${msg})if ${T}[${K.type}](${msg})=="string" then ${msg}=${T}[${K.sgsub}](${msg},"^.-:%d+:%s*","[${errorTag}]: ");end;${T}[${K.error}](${msg},0);end`;
+    return `function(${T},${msg})if ${T}[${K.type}](${msg})==${T}[${K.type}]("")then ${msg}=${T}[${K.sgsub}](${msg},"^.-:%d+:%s*","[${errorTag}]: ");end;${T}[${K.error}](${msg},0);end`;
   })();
 
   const entryMethodLua = (() => {
@@ -799,12 +830,12 @@ export function buildLuauVmWrapper(encryptedB85, buildLayout, options = {}) {
     const dispatch = buildCffGroupTree(0, cffGroups.length - 1, T, st);
     const runner =
       options.errorMasking !== false
-        ? `local ${fn}=${T}[${K.wrapProto}](${T},${T}.${F.M}[${M_MAIN}],{});return function(...)local ${res}=${T}[${K.tpack}](${T}[${K.pcall}](${fn},...));if ${res}[1] then return ${T}[${K.tunpack}](${res},2,${res}.n);end;${T}[${K.errHandler}](${T},${res}[2]);end;`
-        : `return ${T}[${K.wrapProto}](${T},${T}.${F.M}[${M_MAIN}],{});`;
+        ? `local ${fn}=${T}[${K.wrapProto}](${T},${T}.${F.M}[${MS.main}],{});return function(...)local ${res}=${T}[${K.tpack}](${T}[${K.pcall}](${fn},...));if ${res}[1] then return ${T}[${K.tunpack}](${res},2,${res}.n);end;${T}[${K.errHandler}](${T},${res}[2]);end;`
+        : `return ${T}[${K.wrapProto}](${T},${T}.${F.M}[${MS.main}],{});`;
     return `${F.entry}=function(${T})local ${st}=${ST_REASSEMBLE};while ${st}~=${ST_DONE} do ${dispatch}end;${runner}end`;
   })();
 
-  // Decoy Luau standard library APIs (100% safe in both Roblox & standalone Luau)
+  // Decoy Luau standard library APIs
   const decoyApiPool = [
     'bit32.bor', 'bit32.bnot', 'bit32.rrotate', 'bit32.countlz', 'bit32.countrz',
     'buffer.fromstring', 'buffer.tostring', 'buffer.len', 'buffer.copy',
@@ -821,7 +852,6 @@ export function buildLuauVmWrapper(encryptedB85, buildLayout, options = {}) {
     .slice(0, 32)
     .map((expr) => `[${nextNumKey()}]=${expr}`);
 
-  // Assemble all central table entries and shuffle them together (signature Luraph layout)
   const tableEntries = [
     `[${K.bxor}]=bit32.bxor`,
     `[${K.band}]=bit32.band`,
@@ -861,6 +891,8 @@ export function buildLuauVmWrapper(encryptedB85, buildLayout, options = {}) {
     `[${K.decStr}]=${decStrLua}`,
     `[${K.readProto}]=${readProtoLua}`,
     `[${K.errHandler}]=${errHandlerLua}`,
+    `[${K.mixWord}]=${mixWordLua}`,
+    `[${K.probeSig}]=${probeSigLua}`,
     ...decoyApiEntries,
     ...outlinedEntries,
     entryMethodLua,
