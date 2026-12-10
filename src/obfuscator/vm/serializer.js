@@ -130,13 +130,30 @@ export function serializeAndEncryptBytecode(mainProto, buildLayout) {
   const bytes = [];
   const { tags, vmBanks, colOff, colSign, profile } = buildLayout;
 
-  // Per-build masks for UNPACK_INST single-instruction self-unpacking
+  // Per-build masks for UNPACK_INST & Encrypted Jump Table (JT)
   const unpackMaskA = crypto.randomInt(0x100000, 0x0fffffff);
   const unpackMaskB = crypto.randomInt(0x1000, 0xfffff);
   const unpackMaskC = crypto.randomInt(0x1000, 0xfffff);
+  const jtMask = crypto.randomInt(0x100000, 0x3fffffff);
+  const jtStep = 2 * crypto.randomInt(100, 50000) + 1;
   buildLayout.unpackMaskA = unpackMaskA;
   buildLayout.unpackMaskB = unpackMaskB;
   buildLayout.unpackMaskC = unpackMaskC;
+  buildLayout.jtMask = jtMask;
+  buildLayout.jtStep = jtStep;
+
+  // Dedicated 256-byte String Vault S-Box (seed bound to ARX ^ protoMix after serialization)
+  const strSboxSeed = crypto.randomInt(0x100000, 0x7fffffff);
+  const strSbox = new Uint8Array(256);
+  for (let i = 0; i < 256; i++) strSbox[i] = i;
+  let ss = strSboxSeed >>> 0;
+  for (let i = 255; i >= 1; i--) {
+    ss = (ss * buildLayout.strSboxMul + buildLayout.strSboxInc) % 4294967296;
+    const j = ss % (i + 1);
+    const tmp = strSbox[i];
+    strSbox[i] = strSbox[j];
+    strSbox[j] = tmp;
+  }
 
   // Per-build rolling accumulator bound to every deserialized prototype's metadata
   const protoMixSeed = crypto.randomInt(0x100000, 0x1fffffff);
@@ -173,9 +190,7 @@ export function serializeAndEncryptBytecode(mainProto, buildLayout) {
   function writeProto(proto) {
     const protoKey = proto.protoKey;
     const protoVk = (proto.postPrologueVk ?? 0) >>> 0;
-    const vk0 = protoVk & 0xff;
-    const vk1 = (protoVk >>> 8) & 0xff;
-    const vk2 = (protoVk >>> 16) & 0xff;
+    const jtList = proto.jt || [];
 
     for (const field of buildLayout.headerOrder) {
       if (field === 'numParams') writeVarUint(proto.numParams);
@@ -187,6 +202,11 @@ export function serializeAndEncryptBytecode(mainProto, buildLayout) {
 
     for (const section of buildLayout.sectionOrder) {
       if (section === 'consts') {
+        const vaultBytes = [];
+        // Leading noise bytes so String Vault is never empty & offsets are obfuscated
+        const leadNoise = crypto.randomInt(3, 9);
+        for (let z = 0; z < leadNoise; z++) vaultBytes.push(crypto.randomInt(0, 256));
+
         writeVarUint(proto.consts.length);
         for (let ci = 1; ci <= proto.consts.length; ci++) {
           const c = proto.consts[ci - 1];
@@ -199,15 +219,52 @@ export function serializeAndEncryptBytecode(mainProto, buildLayout) {
             writeFloat64(c.value);
           } else if (c.type === 'str') {
             writeByte(tags.str);
-            writeVarUint(c.bytes.length);
-            // vk-bound lazy string stream cipher (cannot be dumped outside real execution)
-            const sBase = buildLayout.strKey + protoKey + vk0 + ci * buildLayout.strIdxStep;
-            const sStep = buildLayout.strPosStep + vk1;
-            for (let j = 0; j < c.bytes.length; j++) {
-              const sk = ((sBase + j * sStep) & 0xff) ^ vk2;
-              writeByte(c.bytes[j] ^ sk);
+
+            // Random inter-string noise padding inside String Vault
+            const padBefore = crypto.randomInt(2, 7);
+            for (let z = 0; z < padBefore; z++) vaultBytes.push(crypto.randomInt(0, 256));
+
+            const off = vaultBytes.length;
+            const len = c.bytes.length;
+            const salt = crypto.randomInt(1000, 0xfffff);
+
+            // 3-layer String Vault cipher: Dedicated S-Box + xorshift29(vk1, salt) + CBC
+            const baseSeed = (buildLayout.strKey + protoKey * 257 + ci * buildLayout.strIdxStep) % 536870912;
+            let k = ((baseSeed ^ protoVk ^ salt) & 0x1fffffff) >>> 0;
+            if (k === 0) k = 135792468;
+            let prev = (salt ^ protoKey ^ (protoVk & 0xff)) & 0xff;
+
+            for (let j = 0; j < len; j++) {
+              k = xorshift29(k);
+              const ks = ((k & 0xff) ^ ((k >>> 8) & 0xff) ^ prev) & 0xff;
+              const enc = strSbox[c.bytes[j]] ^ ks;
+              vaultBytes.push(enc);
+              prev = enc;
             }
+
+            const padAfter = crypto.randomInt(1, 5);
+            for (let z = 0; z < padAfter; z++) vaultBytes.push(crypto.randomInt(0, 256));
+
+            writeVarUint(off);
+            writeVarUint(len);
+            writeVarUint(salt);
           }
+        }
+
+        // Write flat String Vault buffer
+        writeVarUint(vaultBytes.length);
+        for (let z = 0; z < vaultBytes.length; z++) {
+          writeByte(vaultBytes[z]);
+        }
+      } else if (section === 'jt') {
+        writeVarUint(jtList.length);
+        for (let idx = 0; idx < jtList.length; idx++) {
+          const entry = jtList[idx];
+          const jtIdx = idx + 1; // 1-based Lua index
+          const packed = (((entry.stateId & 0x3ff) << 20) | (entry.targetPc & 0xfffff)) >>> 0;
+          const stepWord = (jtIdx * jtStep) % 1073741824;
+          const mask = ((protoVk ^ entry.targetVk2 ^ jtMask ^ stepWord) & 0x3fffffff) >>> 0;
+          writeVarUint((packed ^ mask) >>> 0);
         }
       } else if (section === 'code') {
         const codeLen = proto.code.length;
@@ -234,7 +291,7 @@ export function serializeAndEncryptBytecode(mainProto, buildLayout) {
           colsList[idx] = cols;
         }
 
-        // Pass 1.5: Wrap eligible instructions with UNPACK_INST (single-instruction self-unpack)
+        // Pass 1.5: Wrap eligible instructions with dual-key UNPACK_INST (vk1 ^ blockVk2)
         for (let idx = 0; idx < codeLen; idx++) {
           const inst = proto.code[idx];
           if (!inst.canUnpack) continue;
@@ -246,7 +303,6 @@ export function serializeAndEncryptBytecode(mainProto, buildLayout) {
           const origP1 = cols[bank.colPerm[2]];
           const origP2 = cols[bank.colPerm[3]];
 
-          // Verify strict bit-width safety (8-bit op + 20-bit biased signed operands)
           if (
             origOp < 0 || origOp > 255 ||
             origP0 < -128 || origP0 > 1048000 ||
@@ -256,10 +312,11 @@ export function serializeAndEncryptBytecode(mainProto, buildLayout) {
             continue;
           }
 
+          const combinedVk = (protoVk ^ (inst.blockVk2 ?? 0)) >>> 0;
           const packed0 = (((origOp & 0xff) << 20) | ((origP0 + 128) & 0xfffff)) >>> 0;
-          const uA = (packed0 ^ (protoVk & 0x0fffffff) ^ unpackMaskA) >>> 0;
-          const uB = (((origP1 + 128) & 0xfffff) ^ ((protoVk >>> 4) & 0xfffff) ^ unpackMaskB) >>> 0;
-          const uC = (((origP2 + 128) & 0xfffff) ^ ((protoVk >>> 9) & 0xfffff) ^ unpackMaskC) >>> 0;
+          const uA = (packed0 ^ (combinedVk & 0x0fffffff) ^ unpackMaskA) >>> 0;
+          const uB = (((origP1 + 128) & 0xfffff) ^ ((combinedVk >>> 4) & 0xfffff) ^ unpackMaskB) >>> 0;
+          const uC = (((origP2 + 128) & 0xfffff) ^ ((combinedVk >>> 9) & 0xfffff) ^ unpackMaskC) >>> 0;
 
           const uSlotIdx = bank.pickSlot('UNPACK_INST', false);
           const uSlot = bank.allSlots[uSlotIdx];
@@ -323,7 +380,11 @@ export function serializeAndEncryptBytecode(mainProto, buildLayout) {
 
     // Post-order prototype metadata fold (matches Luau readProto)
     const pTag =
-      (protoKey * 65537 + proto.code.length * 257 + proto.maxReg * 17 + proto.numParams) %
+      (protoKey * 65537 +
+        proto.code.length * 257 +
+        proto.maxReg * 17 +
+        proto.numParams +
+        jtList.length * 31) %
       4294967296;
     protoMix = (protoMix ^ pTag) >>> 0;
     protoMix = (protoMix * protoMixMul) % 4294967296;
@@ -331,14 +392,18 @@ export function serializeAndEncryptBytecode(mainProto, buildLayout) {
 
   writeProto(mainProto);
 
-  // Split key derivation: dispMask/argKey before readProto; strKey/vKey after readProto + protoMix
+  // Split key derivation across ARX hash + protoMix (derives 2 independent 32-bit key words)
   const integrityHash = computeArxIntegrityHash(bytes, buildLayout);
   const finalKeyWord = (integrityHash ^ protoMix) >>> 0;
+  const finalKeyWord2 =
+    (((finalKeyWord * buildLayout.arxMul) % 4294967296) + buildLayout.arxAdd) % 4294967296;
 
   buildLayout.storedDispMask = buildLayout.dispMask ^ (integrityHash & 0xff);
   buildLayout.storedArgKey = buildLayout.argKey ^ ((integrityHash >>> 8) & 0xff);
   buildLayout.storedStrKey = buildLayout.strKey ^ ((finalKeyWord >>> 16) & 0xff);
   buildLayout.storedVKey = (buildLayout.vKey ^ (finalKeyWord & 0x1fffffff)) >>> 0;
+  buildLayout.storedVKey2 = (buildLayout.vKey2 ^ (finalKeyWord2 & 0x1fffffff)) >>> 0;
+  buildLayout.storedStrSboxSeed = (strSboxSeed ^ finalKeyWord2) >>> 0;
 
   // Layer 1: Dynamic Fisher-Yates S-Box
   const sbox = new Uint8Array(256);
