@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { finalizeOpcodeLayout } from './opcodes.js';
 
 const COMPOUND_TO_BIN = {
   '+=': '+',
@@ -41,6 +42,12 @@ const SAFE_DIRECT_ASSIGN_TYPES = new Set([
   'FunctionExpression',
 ]);
 
+const CONST_B_OPS = new Set(['LOADK', 'GETGLOBAL', 'SETGLOBAL', 'SETFIELD', 'RSUBK', 'RDIVK']);
+const CONST_C_OPS = new Set([
+  'GETFIELD', 'SELF', 'ADDK', 'SUBK', 'MULK', 'DIVK', 'MODK',
+  'LTKJMPF', 'LEKJMPF', 'GTKJMPF', 'GEKJMPF',
+]);
+
 const DECOY_STRINGS = [
   'Players', 'ReplicatedStorage', 'RunService', 'Workspace', 'HttpService',
   'TweenService', 'UserInputService', 'Lighting', 'CoreGui', 'StarterGui',
@@ -50,6 +57,7 @@ const DECOY_STRINGS = [
   'RenderStepped', 'Connect', 'Disconnect', 'Clone', 'Destroy',
   'SetAttribute', 'GetAttribute', 'game', 'workspace', 'task', 'script',
   '__index', '__newindex', '__call', 'metatable', 'checksum', 'payload',
+  'CollectionService', 'MarketplaceService', 'TeleportService', 'Debris',
 ];
 
 function isSafeDirectAssignExpr(expr) {
@@ -65,32 +73,73 @@ function pickRandom(arr) {
   return arr[crypto.randomInt(0, arr.length)];
 }
 
+function randRange([min, max]) {
+  if (min >= max) return min;
+  return crypto.randomInt(min, max + 1);
+}
+
+function getConstNumber(expr) {
+  if (!expr) return null;
+  if (expr.type === 'NumberLiteral') return expr.value;
+  if (
+    expr.type === 'UnaryExpression' &&
+    expr.operator === '-' &&
+    expr.argument &&
+    expr.argument.type === 'NumberLiteral'
+  ) {
+    return -expr.argument.value;
+  }
+  if (expr.type === 'ParenExpression') return getConstNumber(expr.expression);
+  return null;
+}
+
+function foldBinaryNumbers(op, a, b) {
+  let res;
+  switch (op) {
+    case '+': res = a + b; break;
+    case '-': res = a - b; break;
+    case '*': res = a * b; break;
+    case '/': res = b !== 0 ? a / b : NaN; break;
+    case '//': res = b !== 0 ? Math.floor(a / b) : NaN; break;
+    case '%': res = b !== 0 ? a - Math.floor(a / b) * b : NaN; break;
+    case '^': res = Math.pow(a, b); break;
+    default: return null;
+  }
+  return Number.isFinite(res) ? res : null;
+}
+
 /**
- * Pass 1: วิเคราะห์ Lexical Scope เพื่อหาตัวแปร local ที่ถูก closure ภายในจับไปใช้ (captured)
+ * Pass 1: วิเคราะห์ Lexical Scope แยกตัวแปร captured แบบ immutable (ไม่ต้อง Box)
+ * ออกจากตัวแปร captured แบบ mutable (ต้อง Box) เพื่อรีดความเร็วสูงสุด
  */
 function analyzeCaptures(chunk) {
   let nextSymId = 1;
   const capturedSymbols = new Set();
+  const mutatedSymbols = new Set();
   const nodeSymbols = new WeakMap();
 
   function createScope(parent, fnDepth) {
     return { parent, fnDepth, locals: new Map() };
   }
 
-  function declare(scope, name, tagNode = null) {
+  function declare(scope, name, tagNode = null, forceMutable = false) {
     const sym = { id: nextSymId++, name, fnDepth: scope.fnDepth };
     scope.locals.set(name, sym);
     if (tagNode) nodeSymbols.set(tagNode, sym);
+    if (forceMutable) mutatedSymbols.add(sym.id);
     return sym;
   }
 
-  function resolve(scope, name) {
+  function resolve(scope, name, isWrite = false) {
     let cur = scope;
     while (cur) {
       if (cur.locals.has(name)) {
         const sym = cur.locals.get(name);
         if (sym.fnDepth < scope.fnDepth) {
           capturedSymbols.add(sym.id);
+        }
+        if (isWrite) {
+          mutatedSymbols.add(sym.id);
         }
         return sym;
       }
@@ -105,7 +154,8 @@ function analyzeCaptures(chunk) {
 
   function walkFunction(fnNode, outerScope, fnNameNode = null) {
     if (fnNameNode) {
-      declare(outerScope, fnNameNode.name, fnNameNode);
+      // Recursive local function references itself before CLOSURE stores it -> must box if captured
+      declare(outerScope, fnNameNode.name, fnNameNode, true);
     }
     const fnScope = createScope(outerScope, outerScope.fnDepth + 1);
     if (fnNode.isMethod) {
@@ -115,6 +165,15 @@ function analyzeCaptures(chunk) {
       declare(fnScope, p.name, p);
     }
     walkBlock(fnNode.body, fnScope);
+  }
+
+  function walkAssignTarget(target, scope) {
+    if (!target) return;
+    if (target.type === 'Identifier') {
+      resolve(scope, target.name, true);
+    } else {
+      walkExpr(target, scope);
+    }
   }
 
   function walkStmt(stmt, scope) {
@@ -128,15 +187,15 @@ function analyzeCaptures(chunk) {
         walkFunction(stmt, scope, stmt.name);
         break;
       case 'FunctionStatement':
-        walkExpr(stmt.target, scope);
+        walkAssignTarget(stmt.target, scope);
         walkFunction(stmt, scope, null);
         break;
       case 'AssignmentStatement':
-        for (const t of stmt.targets) walkExpr(t, scope);
+        for (const t of stmt.targets) walkAssignTarget(t, scope);
         for (const v of stmt.values) walkExpr(v, scope);
         break;
       case 'CompoundAssignmentStatement':
-        walkExpr(stmt.target, scope);
+        walkAssignTarget(stmt.target, scope);
         walkExpr(stmt.value, scope);
         break;
       case 'CallStatement':
@@ -190,7 +249,7 @@ function analyzeCaptures(chunk) {
     if (!expr) return;
     switch (expr.type) {
       case 'Identifier':
-        resolve(scope, expr.name);
+        resolve(scope, expr.name, false);
         break;
       case 'MemberExpression':
         walkExpr(expr.base, scope);
@@ -245,7 +304,7 @@ function analyzeCaptures(chunk) {
 
   const rootScope = createScope(null, 0);
   walkBlock(chunk.body, rootScope);
-  return { capturedSymbols, nodeSymbols };
+  return { capturedSymbols, mutatedSymbols, nodeSymbols };
 }
 
 function isMultiResultExpr(expr) {
@@ -258,25 +317,22 @@ function isMultiResultExpr(expr) {
 }
 
 export function compileChunkToBytecode(chunk, buildLayout) {
-  const { pickOp, decoyOps } = buildLayout;
-  const { capturedSymbols, nodeSymbols } = analyzeCaptures(chunk);
+  const { pickSlot, decoySlots, allSlots, profile } = buildLayout;
+  const { capturedSymbols, mutatedSymbols, nodeSymbols } = analyzeCaptures(chunk);
   const stats = { functions: 0, instructions: 0, constants: 0 };
 
-  /**
-   * Generates a realistic decoy nested prototype to inflate VM density
-   */
   function buildFakeProto(nestedDepth = 0) {
     stats.functions++;
     const numParams = crypto.randomInt(1, 4);
-    const maxReg = numParams + crypto.randomInt(5, 10);
+    const maxReg = numParams + crypto.randomInt(5, 11);
     const consts = [];
     const code = [];
     const protos = [];
 
-    const constTarget = crypto.randomInt(8, 16);
+    const constTarget = randRange(profile.fakeProtoConstRange);
     for (let i = 0; i < constTarget; i++) {
       if (i % 3 === 0) {
-        consts.push({ type: 'num', value: crypto.randomInt(1, 9999) });
+        consts.push({ type: 'num', value: crypto.randomInt(1, 99999) });
       } else {
         const s = pickRandom(DECOY_STRINGS);
         consts.push({ type: 'str', bytes: Array.from(Buffer.from(s, 'utf8')) });
@@ -284,17 +340,17 @@ export function compileChunkToBytecode(chunk, buildLayout) {
       stats.constants++;
     }
 
-    if (nestedDepth < 1 && crypto.randomInt(0, 2) === 1) {
+    if (nestedDepth < profile.fakeProtoMaxDepth && crypto.randomInt(0, 10) < 6) {
       protos.push(buildFakeProto(nestedDepth + 1));
     }
 
     const pushInst = (opName, a, b, c) => {
       stats.instructions++;
-      code.push({ op: pickOp(opName), opName, a, b, c });
+      code.push({ slot: pickSlot(opName, false), op: 0, opName, a, b, c });
       return code.length;
     };
 
-    const instCount = crypto.randomInt(16, 30);
+    const instCount = randRange(profile.fakeProtoInstRange);
     for (let i = 0; i < instCount; i++) {
       const rA = crypto.randomInt(1, maxReg - 1);
       const rB = crypto.randomInt(1, maxReg - 1);
@@ -302,31 +358,17 @@ export function compileChunkToBytecode(chunk, buildLayout) {
       const kIdx = crypto.randomInt(1, consts.length + 1);
       const roll = crypto.randomInt(0, 10);
 
-      if (roll === 0) {
-        pushInst('GETGLOBAL', rA, kIdx, 0);
-      } else if (roll === 1) {
-        pushInst('LOADK', rA, kIdx, 0);
-      } else if (roll === 2) {
-        pushInst('GETFIELD', rA, rB, kIdx);
-      } else if (roll === 3) {
-        pushInst('SELF', rA, rB, kIdx);
-      } else if (roll === 4) {
-        pushInst(pickRandom(['ADD', 'SUB', 'MUL', 'MOD']), rA, rB, rC);
-      } else if (roll === 5) {
-        pushInst(pickRandom(['EQ', 'NEQ', 'LT', 'LE']), rA, rB, rC);
-      } else if (roll === 6) {
-        pushInst('NEWTABLE', rA, 0, 0);
-      } else if (roll === 7 && protos.length > 0) {
-        pushInst('CLOSURE', rA, 1, 0);
-      } else {
+      if (roll === 0) pushInst('GETGLOBAL', rA, kIdx, 0);
+      else if (roll === 1) pushInst('LOADK', rA, kIdx, 0);
+      else if (roll === 2) pushInst('GETFIELD', rA, rB, kIdx);
+      else if (roll === 3) pushInst('SELF', rA, rB, kIdx);
+      else if (roll === 4) pushInst(pickRandom(['ADD', 'SUB', 'MUL', 'MOD']), rA, rB, rC);
+      else if (roll === 5) pushInst(pickRandom(['EQ', 'NEQ', 'LT', 'LE']), rA, rB, rC);
+      else if (roll === 6) pushInst('NEWTABLE', rA, 0, 0);
+      else if (roll === 7 && protos.length > 0) pushInst('CLOSURE', rA, 1, 0);
+      else {
         stats.instructions++;
-        code.push({
-          op: pickRandom(decoyOps),
-          opName: 'DECOY',
-          a: rA,
-          b: rB,
-          c: rC,
-        });
+        code.push({ slot: pickRandom(decoySlots), op: 0, opName: 'DECOY', a: rA, b: rB, c: rC });
       }
     }
 
@@ -357,6 +399,7 @@ export function compileChunkToBytecode(chunk, buildLayout) {
     let maxReg = 1;
     let activeScope = null;
     let loopDepth = 0;
+    let inDeadCode = false;
     const loopStack = [];
 
     function reserveMaxReg(r) {
@@ -375,13 +418,17 @@ export function compileChunkToBytecode(chunk, buildLayout) {
 
     function emit(opName, a = 0, b = 0, c = 0) {
       stats.instructions++;
-      code.push({ op: pickOp(opName), opName, a, b, c });
+      const slot = pickSlot(opName, !inDeadCode && loopDepth > 0);
+      if (!inDeadCode) {
+        allSlots[slot].weight += Math.pow(16, Math.min(loopDepth, 3));
+      }
+      code.push({ slot, op: 0, opName, a, b, c });
       return code.length;
     }
 
     function emitDecoyRaw(a, b, c) {
       stats.instructions++;
-      code.push({ op: pickRandom(decoyOps), opName: 'DECOY', a, b, c });
+      code.push({ slot: pickRandom(decoySlots), op: 0, opName: 'DECOY', a, b, c });
       return code.length;
     }
 
@@ -420,45 +467,34 @@ export function compileChunkToBytecode(chunk, buildLayout) {
 
     function addDecoyConst() {
       if (crypto.randomInt(0, 3) === 0) {
-        return addNumConst(crypto.randomInt(10, 99999));
+        return addNumConst(crypto.randomInt(10, 999999));
       }
       return addAsciiConst(pickRandom(DECOY_STRINGS));
     }
 
     function emitJunkInstructions(regs, count, fakeProtoIds) {
+      const prevDead = inDeadCode;
+      inDeadCode = true;
       const [r1, r2, r3, r4] = regs;
       for (let i = 0; i < count; i++) {
         const pick = crypto.randomInt(0, 11);
-        if (pick === 0) {
-          emit('GETGLOBAL', r1, addAsciiConst(pickRandom(DECOY_STRINGS)), 0);
-        } else if (pick === 1) {
-          emit('LOADK', r2, addDecoyConst(), 0);
-        } else if (pick === 2) {
-          emit('SELF', r2, r1, addAsciiConst(pickRandom(DECOY_STRINGS)));
-        } else if (pick === 3) {
-          emit('GETFIELD', r3, r1, addAsciiConst(pickRandom(DECOY_STRINGS)));
-        } else if (pick === 4) {
+        if (pick === 0) emit('GETGLOBAL', r1, addAsciiConst(pickRandom(DECOY_STRINGS)), 0);
+        else if (pick === 1) emit('LOADK', r2, addDecoyConst(), 0);
+        else if (pick === 2) emit('SELF', r2, r1, addAsciiConst(pickRandom(DECOY_STRINGS)));
+        else if (pick === 3) emit('GETFIELD', r3, r1, addAsciiConst(pickRandom(DECOY_STRINGS)));
+        else if (pick === 4) {
           emit('NEWTABLE', r3, 0, 0);
           emit('SETFIELD', r3, addAsciiConst(pickRandom(DECOY_STRINGS)), r2);
-        } else if (pick === 5) {
-          emit(pickRandom(['ADD', 'SUB', 'MUL', 'MOD']), r4, r2, r3);
-        } else if (pick === 6) {
-          emit(pickRandom(['EQ', 'NEQ', 'LT', 'LE']), r4, r2, r3);
-        } else if (pick === 7) {
-          emit('CALL', r2, 1, 1);
-        } else if (pick === 8 && fakeProtoIds.length > 0) {
-          emit('CLOSURE', r3, pickRandom(fakeProtoIds), 0);
-        } else if (pick === 9) {
-          emit('RETURN', r1, 1, 0);
-        } else {
-          emitDecoyRaw(pickRandom(regs), pickRandom(regs), pickRandom(regs));
-        }
+        } else if (pick === 5) emit(pickRandom(['ADD', 'SUB', 'MUL', 'MOD']), r4, r2, r3);
+        else if (pick === 6) emit(pickRandom(['EQ', 'NEQ', 'LT', 'LE']), r4, r2, r3);
+        else if (pick === 7) emit('CALL', r2, 1, 1);
+        else if (pick === 8 && fakeProtoIds.length > 0) emit('CLOSURE', r3, pickRandom(fakeProtoIds), 0);
+        else if (pick === 9) emit('RETURN', r1, 1, 0);
+        else emitDecoyRaw(pickRandom(regs), pickRandom(regs), pickRandom(regs));
       }
+      inDeadCode = prevDead;
     }
 
-    /**
-     * Emits an opaque-predicate guarded dead block (only used in root non-loop paths)
-     */
     function emitOpaqueJunkBlock(fakeProtoIds) {
       const savedTop = regTop;
       const r1 = allocReg();
@@ -468,28 +504,25 @@ export function compileChunkToBytecode(chunk, buildLayout) {
       const variant = crypto.randomInt(0, 3);
       let skipPc;
 
+      const prevDead = inDeadCode;
+      inDeadCode = true;
       if (variant === 0) {
-        // n * (n + 1) % 2 == 0 is ALWAYS true
         const n = crypto.randomInt(17, 899);
         emit('LOADK', r1, addNumConst(n), 0);
         emit('LOADK', r2, addNumConst(n + 1), 0);
         emit('MUL', r3, r1, r2);
-        emit('LOADK', r4, addNumConst(2), 0);
-        emit('MOD', r3, r3, r4);
+        emit('MODK', r3, r3, addNumConst(2));
         emit('LOADK', r4, addNumConst(0), 0);
         emit('EQ', r3, r3, r4);
         skipPc = emit('JMPT', r3, 0, 0);
       } else if (variant === 1) {
-        // (2k + 1) % 2 == 0 is ALWAYS false
         const odd = 2 * crypto.randomInt(13, 440) + 1;
         emit('LOADK', r1, addNumConst(odd), 0);
-        emit('LOADK', r2, addNumConst(2), 0);
-        emit('MOD', r3, r1, r2);
+        emit('MODK', r3, r1, addNumConst(2));
         emit('LOADK', r4, addNumConst(0), 0);
         emit('EQ', r3, r3, r4);
         skipPc = emit('JMPF', r3, 0, 0);
       } else {
-        // a * b == b * a is ALWAYS true
         const a = crypto.randomInt(7, 251);
         const b = crypto.randomInt(7, 251);
         emit('LOADK', r1, addNumConst(a), 0);
@@ -499,20 +532,21 @@ export function compileChunkToBytecode(chunk, buildLayout) {
         emit('EQ', r3, r3, r4);
         skipPc = emit('JMPT', r3, 0, 0);
       }
+      inDeadCode = prevDead;
 
-      emitJunkInstructions([r1, r2, r3, r4], crypto.randomInt(10, 18), fakeProtoIds);
+      emitJunkInstructions([r1, r2, r3, r4], randRange(profile.opaqueJunkRange), fakeProtoIds);
       patchJump(skipPc, currentPc());
       freeTo(savedTop);
     }
 
-    /**
-     * Appends unreachable dead code after the final RETURN (0% runtime overhead!)
-     */
     function emitDeadTail(fakeProtoIds, count) {
+      if (count <= 0) return;
+      const prevDead = inDeadCode;
+      inDeadCode = true;
       reserveMaxReg(4);
-      const regs = [1, 2, 3, 4];
-      emitJunkInstructions(regs, count, fakeProtoIds);
+      emitJunkInstructions([1, 2, 3, 4], count, fakeProtoIds);
       emit('RETURN', 1, 0, 0);
+      inDeadCode = prevDead;
     }
 
     function pushScope() {
@@ -533,7 +567,9 @@ export function compileChunkToBytecode(chunk, buildLayout) {
 
     function bindLocal(name, tagNode, preAllocatedReg = null, forceBox = false) {
       const sym = tagNode ? nodeSymbols.get(tagNode) : null;
-      const boxed = forceBox || (sym ? capturedSymbols.has(sym.id) : false);
+      const boxed =
+        forceBox ||
+        (sym ? capturedSymbols.has(sym.id) && mutatedSymbols.has(sym.id) : false);
       const reg = preAllocatedReg !== null ? preAllocatedReg : allocReg();
       const entry = { reg, boxed, symId: sym ? sym.id : null };
       activeScope.vars.set(name, entry);
@@ -596,7 +632,9 @@ export function compileChunkToBytecode(chunk, buildLayout) {
         const found = p.findLocalByName(name);
         if (found && found.symId !== null) {
           const upIdx = resolveUpvalue(found.symId);
-          if (upIdx !== null) return { kind: 'upval', index: upIdx };
+          if (upIdx !== null) {
+            return { kind: 'upval', index: upIdx, boxed: found.boxed };
+          }
         }
         p = p.parentCtx;
       }
@@ -621,6 +659,77 @@ export function compileChunkToBytecode(chunk, buildLayout) {
       return reg;
     }
 
+    /**
+     * Emits fused compare-jumps & short-circuit `and` directly without boolean temporaries
+     */
+    function compileConditionJumpFalse(expr, falseJumps) {
+      const baseTemp = regTop;
+      if (expr.type === 'ParenExpression') {
+        compileConditionJumpFalse(expr.expression, falseJumps);
+        return;
+      }
+
+      if (expr.type === 'BinaryExpression') {
+        if (expr.operator === 'and') {
+          compileConditionJumpFalse(expr.left, falseJumps);
+          compileConditionJumpFalse(expr.right, falseJumps);
+          return;
+        }
+
+        const op = expr.operator;
+        if (op === '<' || op === '<=' || op === '>' || op === '>=' || op === '==' || op === '~=') {
+          const rightNum = getConstNumber(expr.right);
+          if (rightNum !== null && (op === '<' || op === '<=' || op === '>' || op === '>=')) {
+            const lReg = compileExprToReg(expr.left);
+            const kIdx = addNumConst(rightNum);
+            const jmpOp =
+              op === '<' ? 'LTKJMPF' :
+              op === '<=' ? 'LEKJMPF' :
+              op === '>' ? 'GTKJMPF' : 'GEKJMPF';
+            falseJumps.push(emit(jmpOp, lReg, 0, kIdx));
+            freeTo(baseTemp);
+            return;
+          }
+
+          const leftNum = getConstNumber(expr.left);
+          if (leftNum !== null && (op === '<' || op === '<=' || op === '>' || op === '>=')) {
+            const rReg = compileExprToReg(expr.right);
+            const kIdx = addNumConst(leftNum);
+            const jmpOp =
+              op === '<' ? 'GTKJMPF' :
+              op === '<=' ? 'GEKJMPF' :
+              op === '>' ? 'LTKJMPF' : 'LEKJMPF';
+            falseJumps.push(emit(jmpOp, rReg, 0, kIdx));
+            freeTo(baseTemp);
+            return;
+          }
+
+          // Preserve strict left-to-right evaluation order
+          const lReg = compileExprToReg(expr.left);
+          const rReg = compileExprToReg(expr.right);
+          if (op === '<') falseJumps.push(emit('LTJMPF', lReg, 0, rReg));
+          else if (op === '<=') falseJumps.push(emit('LEJMPF', lReg, 0, rReg));
+          else if (op === '==') falseJumps.push(emit('EQJMPF', lReg, 0, rReg));
+          else if (op === '~=') falseJumps.push(emit('NEQJMPF', lReg, 0, rReg));
+          else if (op === '>') falseJumps.push(emit('LTJMPF', rReg, 0, lReg));
+          else falseJumps.push(emit('LEJMPF', rReg, 0, lReg));
+          freeTo(baseTemp);
+          return;
+        }
+      }
+
+      if (expr.type === 'UnaryExpression' && expr.operator === 'not') {
+        const argReg = compileExprToReg(expr.argument);
+        falseJumps.push(emit('JMPT', argReg, 0, 0));
+        freeTo(baseTemp);
+        return;
+      }
+
+      const condReg = compileExprToReg(expr);
+      falseJumps.push(emit('JMPF', condReg, 0, 0));
+      freeTo(baseTemp);
+    }
+
     const ctx = {
       parentCtx,
       findLocalBySymId,
@@ -628,14 +737,19 @@ export function compileChunkToBytecode(chunk, buildLayout) {
       resolveUpvalue,
     };
 
-    // Inject fake nested prototypes into root chunk
     const fakeProtoIds = [];
     if (isRoot) {
-      const preFakeCount = crypto.randomInt(2, 4);
+      const preFakeCount = randRange(profile.preFakeProtos);
       for (let i = 0; i < preFakeCount; i++) {
         protos.push(buildFakeProto(0));
         fakeProtoIds.push(protos.length);
       }
+    } else if (
+      profile.childFakeProtoChance > 0 &&
+      crypto.randomInt(0, 100) < profile.childFakeProtoChance
+    ) {
+      protos.push(buildFakeProto(1));
+      fakeProtoIds.push(protos.length);
     }
 
     pushScope();
@@ -694,7 +808,7 @@ export function compileChunkToBytecode(chunk, buildLayout) {
               emit('MOVE', destReg, resolved.entry.reg, 0);
             }
           } else if (resolved.kind === 'upval') {
-            emit('GETUPVAL', destReg, resolved.index, 0);
+            emit(resolved.boxed ? 'GETUPVALB' : 'GETUPVAL', destReg, resolved.index, 0);
           } else {
             const k = addAsciiConst(resolved.name);
             emit('GETGLOBAL', destReg, k, 0);
@@ -719,6 +833,13 @@ export function compileChunkToBytecode(chunk, buildLayout) {
         }
 
         case 'UnaryExpression': {
+          if (expr.operator === '-') {
+            const folded = getConstNumber(expr);
+            if (folded !== null) {
+              emit('LOADK', destReg, addNumConst(folded), 0);
+              break;
+            }
+          }
           const argReg = compileExprToReg(expr.argument);
           const op = expr.operator === '-' ? 'UNM' : expr.operator === 'not' ? 'NOT' : 'LEN';
           emit(op, destReg, argReg, 0);
@@ -727,14 +848,15 @@ export function compileChunkToBytecode(chunk, buildLayout) {
         }
 
         case 'BinaryExpression': {
-          if (expr.operator === 'and') {
+          const op = expr.operator;
+          if (op === 'and') {
             compileExpr(expr.left, destReg, 1);
             const jmp = emit('JMPF', destReg, 0, 0);
             compileExpr(expr.right, destReg, 1);
             patchJump(jmp, currentPc());
             break;
           }
-          if (expr.operator === 'or') {
+          if (op === 'or') {
             compileExpr(expr.left, destReg, 1);
             const jmp = emit('JMPT', destReg, 0, 0);
             compileExpr(expr.right, destReg, 1);
@@ -742,23 +864,80 @@ export function compileChunkToBytecode(chunk, buildLayout) {
             break;
           }
 
-          let opName = BIN_OP_MAP[expr.operator];
-          let leftExpr = expr.left;
-          let rightExpr = expr.right;
-          if (!opName) {
-            opName = expr.operator === '>' ? 'LT' : 'LE';
-            leftExpr = expr.right;
-            rightExpr = expr.left;
+          // Compile-time constant folding
+          const lNum = getConstNumber(expr.left);
+          const rNum = getConstNumber(expr.right);
+          if (lNum !== null && rNum !== null) {
+            const folded = foldBinaryNumbers(op, lNum, rNum);
+            if (folded !== null) {
+              emit('LOADK', destReg, addNumConst(folded), 0);
+              break;
+            }
           }
 
-          const lReg = compileExprToReg(leftExpr);
-          const rReg = compileExprToReg(rightExpr);
-          emit(opName, destReg, lReg, rReg);
+          // Fast constant-operand arithmetic (eliminates LOADK inside hot loops)
+          if (rNum !== null) {
+            const kOp =
+              op === '+' ? 'ADDK' :
+              op === '-' ? 'SUBK' :
+              op === '*' ? 'MULK' :
+              op === '/' ? 'DIVK' :
+              op === '%' ? 'MODK' : null;
+            if (kOp) {
+              const lReg = compileExprToReg(expr.left);
+              emit(kOp, destReg, lReg, addNumConst(rNum));
+              freeTo(baseTemp);
+              break;
+            }
+          }
+
+          if (lNum !== null) {
+            if (op === '+' || op === '*') {
+              const rReg = compileExprToReg(expr.right);
+              emit(op === '+' ? 'ADDK' : 'MULK', destReg, rReg, addNumConst(lNum));
+              freeTo(baseTemp);
+              break;
+            }
+            if (op === '-' || op === '/') {
+              const rReg = compileExprToReg(expr.right);
+              emit(op === '-' ? 'RSUBK' : 'RDIVK', destReg, addNumConst(lNum), rReg);
+              freeTo(baseTemp);
+              break;
+            }
+          }
+
+          // Preserve strict left-to-right evaluation order for all binary ops
+          const lReg = compileExprToReg(expr.left);
+          const rReg = compileExprToReg(expr.right);
+          const opName = BIN_OP_MAP[op];
+          if (opName) {
+            emit(opName, destReg, lReg, rReg);
+          } else {
+            emit(op === '>' ? 'LT' : 'LE', destReg, rReg, lReg);
+          }
           freeTo(baseTemp);
           break;
         }
 
         case 'CallExpression': {
+          // Ultra-fast 1-arg single-return call (e.g., sin(i), cos(i), floor(...))
+          if (retCount === 1 && expr.args.length === 1 && !isMultiResultExpr(expr.args[0])) {
+            if (expr.callee.type === 'Identifier') {
+              const resolved = lookupVar(expr.callee.name);
+              if (resolved.kind === 'upval') {
+                const argReg = compileExprToReg(expr.args[0]);
+                emit(resolved.boxed ? 'CALLUV1B' : 'CALLUV1', destReg, resolved.index, argReg);
+                freeTo(baseTemp);
+                break;
+              }
+            }
+            const fnReg = compileExprToReg(expr.callee);
+            const argReg = compileExprToReg(expr.args[0]);
+            emit('CALL1', destReg, fnReg, argReg);
+            freeTo(baseTemp);
+            break;
+          }
+
           const callBase = regTop;
           let funcReg;
           if (retCount === -1) {
@@ -922,12 +1101,13 @@ export function compileChunkToBytecode(chunk, buildLayout) {
         case 'IfExpression': {
           const endJumps = [];
           for (const branch of expr.branches) {
-            const condReg = compileExprToReg(branch.condition);
-            const falseJmp = emit('JMPF', condReg, 0, 0);
+            const falseJumps = [];
+            compileConditionJumpFalse(branch.condition, falseJumps);
             freeTo(baseTemp);
             compileExpr(branch.value, destReg, 1);
             endJumps.push(emit('JMP', 0, 0, 0));
-            patchJump(falseJmp, currentPc());
+            const nextPc = currentPc();
+            for (const fj of falseJumps) patchJump(fj, nextPc);
           }
           compileExpr(expr.alternate, destReg, 1);
           const endPc = currentPc();
@@ -998,14 +1178,19 @@ export function compileChunkToBytecode(chunk, buildLayout) {
 
     function compileBlock(stmts, injectRootOpaque = false) {
       let injected = 0;
-      const maxInjections = 5;
-      if (injectRootOpaque && loopDepth === 0) {
+      const maxInjections = profile.maxOpaqueBlocks;
+      if (injectRootOpaque && loopDepth === 0 && maxInjections > 0) {
         emitOpaqueJunkBlock(fakeProtoIds);
         injected++;
       }
       for (const stmt of stmts) {
         compileStmt(stmt);
-        if (injectRootOpaque && loopDepth === 0 && injected < maxInjections && stmt.type !== 'ReturnStatement') {
+        if (
+          injectRootOpaque &&
+          loopDepth === 0 &&
+          injected < maxInjections &&
+          stmt.type !== 'ReturnStatement'
+        ) {
           emitOpaqueJunkBlock(fakeProtoIds);
           injected++;
         }
@@ -1184,24 +1369,42 @@ export function compileChunkToBytecode(chunk, buildLayout) {
         }
 
         case 'CompoundAssignmentStatement': {
-          const binOp = BIN_OP_MAP[COMPOUND_TO_BIN[stmt.operator]];
+          const baseOp = COMPOUND_TO_BIN[stmt.operator];
+          const binOp = BIN_OP_MAP[baseOp];
           const t = stmt.target;
+          const rhsConst = getConstNumber(stmt.value);
+          const kBinOp =
+            rhsConst !== null
+              ? baseOp === '+' ? 'ADDK'
+              : baseOp === '-' ? 'SUBK'
+              : baseOp === '*' ? 'MULK'
+              : baseOp === '/' ? 'DIVK'
+              : baseOp === '%' ? 'MODK' : null
+              : null;
 
           if (t.type === 'Identifier') {
             const r = lookupVar(t.name);
             if (r.kind === 'local' && !r.entry.boxed) {
-              const rhsReg = compileExprToReg(stmt.value);
-              emit(binOp, r.entry.reg, r.entry.reg, rhsReg);
+              if (kBinOp) {
+                emit(kBinOp, r.entry.reg, r.entry.reg, addNumConst(rhsConst));
+              } else {
+                const rhsReg = compileExprToReg(stmt.value);
+                emit(binOp, r.entry.reg, r.entry.reg, rhsReg);
+              }
               freeTo(stmtBase);
               break;
             }
             const curValReg = allocReg();
             if (r.kind === 'local') emit('GETBOX', curValReg, r.entry.reg, 0);
-            else if (r.kind === 'upval') emit('GETUPVAL', curValReg, r.index, 0);
+            else if (r.kind === 'upval') emit(r.boxed ? 'GETUPVALB' : 'GETUPVAL', curValReg, r.index, 0);
             else emit('GETGLOBAL', curValReg, addAsciiConst(r.name), 0);
 
-            const rhsReg = compileExprToReg(stmt.value);
-            emit(binOp, curValReg, curValReg, rhsReg);
+            if (kBinOp) {
+              emit(kBinOp, curValReg, curValReg, addNumConst(rhsConst));
+            } else {
+              const rhsReg = compileExprToReg(stmt.value);
+              emit(binOp, curValReg, curValReg, rhsReg);
+            }
 
             if (r.kind === 'local') emit('SETBOX', curValReg, r.entry.reg, 0);
             else if (r.kind === 'upval') emit('SETUPVAL', curValReg, r.index, 0);
@@ -1211,16 +1414,16 @@ export function compileChunkToBytecode(chunk, buildLayout) {
             const curValReg = allocReg();
             const k = addAsciiConst(t.property);
             emit('GETFIELD', curValReg, objReg, k);
-            const rhsReg = compileExprToReg(stmt.value);
-            emit(binOp, curValReg, curValReg, rhsReg);
+            if (kBinOp) emit(kBinOp, curValReg, curValReg, addNumConst(rhsConst));
+            else emit(binOp, curValReg, curValReg, compileExprToReg(stmt.value));
             emit('SETFIELD', objReg, k, curValReg);
           } else if (t.type === 'IndexExpression') {
             const objReg = compileExprToReg(t.base);
             const idxReg = compileExprToReg(t.index);
             const curValReg = allocReg();
             emit('GETTABLE', curValReg, objReg, idxReg);
-            const rhsReg = compileExprToReg(stmt.value);
-            emit(binOp, curValReg, curValReg, rhsReg);
+            if (kBinOp) emit(kBinOp, curValReg, curValReg, addNumConst(rhsConst));
+            else emit(binOp, curValReg, curValReg, compileExprToReg(stmt.value));
             emit('SETTABLE', objReg, idxReg, curValReg);
           }
           freeTo(stmtBase);
@@ -1241,8 +1444,8 @@ export function compileChunkToBytecode(chunk, buildLayout) {
         case 'IfStatement': {
           const endJumps = [];
           for (const branch of stmt.branches) {
-            const condReg = compileExprToReg(branch.condition);
-            const falseJmp = emit('JMPF', condReg, 0, 0);
+            const falseJumps = [];
+            compileConditionJumpFalse(branch.condition, falseJumps);
             freeTo(stmtBase);
 
             pushScope();
@@ -1250,7 +1453,8 @@ export function compileChunkToBytecode(chunk, buildLayout) {
             popScope();
 
             endJumps.push(emit('JMP', 0, 0, 0));
-            patchJump(falseJmp, currentPc());
+            const nextPc = currentPc();
+            for (const fj of falseJumps) patchJump(fj, nextPc);
           }
           if (stmt.alternate) {
             pushScope();
@@ -1268,8 +1472,8 @@ export function compileChunkToBytecode(chunk, buildLayout) {
           loopDepth++;
 
           const condPc = currentPc();
-          const condReg = compileExprToReg(stmt.condition);
-          const exitJmp = emit('JMPF', condReg, 0, 0);
+          const exitJumps = [];
+          compileConditionJumpFalse(stmt.condition, exitJumps);
           freeTo(stmtBase);
 
           pushScope();
@@ -1279,7 +1483,7 @@ export function compileChunkToBytecode(chunk, buildLayout) {
           emit('JMP', 0, condPc, 0);
           const endPc = currentPc();
 
-          patchJump(exitJmp, endPc);
+          for (const ej of exitJumps) patchJump(ej, endPc);
           for (const j of loopCtx.breakJumps) patchJump(j, endPc);
           for (const j of loopCtx.continueJumps) patchJump(j, condPc);
           loopDepth--;
@@ -1297,8 +1501,9 @@ export function compileChunkToBytecode(chunk, buildLayout) {
           compileBlock(stmt.body);
 
           const condPc = currentPc();
-          const condReg = compileExprToReg(stmt.condition);
-          emit('JMPF', condReg, startPc, 0);
+          const backJumps = [];
+          compileConditionJumpFalse(stmt.condition, backJumps);
+          for (const bj of backJumps) patchJump(bj, startPc);
           popScope();
 
           const endPc = currentPc();
@@ -1436,25 +1641,23 @@ export function compileChunkToBytecode(chunk, buildLayout) {
     compileBlock(fnInfo.body, isRoot);
     emit('RETURN', 1, 0, 0);
 
-    // Add post-return fake protos & unreachable dead tail (0% runtime overhead)
     if (isRoot) {
-      const postFakeCount = crypto.randomInt(1, 3);
+      const postFakeCount = randRange(profile.postFakeProtos);
       for (let i = 0; i < postFakeCount; i++) {
         protos.push(buildFakeProto(0));
         fakeProtoIds.push(protos.length);
       }
-      emitDeadTail(fakeProtoIds, crypto.randomInt(24, 38));
+      emitDeadTail(fakeProtoIds, randRange(profile.rootDeadTailRange));
     } else {
-      emitDeadTail([], crypto.randomInt(8, 16));
+      emitDeadTail(fakeProtoIds, randRange(profile.childDeadTailRange));
     }
 
     popScope();
 
-    // Inject extra decoy constants & shuffle the entire constant pool
     const extraDecoys = isRoot
-      ? Math.max(0, 24 - consts.length) + crypto.randomInt(6, 12)
-      : consts.length < 24
-        ? crypto.randomInt(4, 8)
+      ? Math.max(0, profile.rootMinConsts - consts.length) + randRange(profile.rootExtraConsts)
+      : consts.length < 32
+        ? randRange(profile.childExtraConsts)
         : 0;
     for (let i = 0; i < extraDecoys; i++) {
       addDecoyConst();
@@ -1475,14 +1678,9 @@ export function compileChunkToBytecode(chunk, buildLayout) {
     }
 
     for (const inst of code) {
-      if (
-        inst.opName === 'LOADK' ||
-        inst.opName === 'GETGLOBAL' ||
-        inst.opName === 'SETGLOBAL' ||
-        inst.opName === 'SETFIELD'
-      ) {
+      if (CONST_B_OPS.has(inst.opName)) {
         inst.b = oldToNew[inst.b];
-      } else if (inst.opName === 'GETFIELD' || inst.opName === 'SELF') {
+      } else if (CONST_C_OPS.has(inst.opName)) {
         inst.c = oldToNew[inst.c];
       }
     }
@@ -1507,6 +1705,9 @@ export function compileChunkToBytecode(chunk, buildLayout) {
     },
     null
   );
+
+  // Assign final frequency-weighted opcode IDs after profiling all loops
+  finalizeOpcodeLayout(buildLayout, mainProto);
 
   return { mainProto, stats };
 }
