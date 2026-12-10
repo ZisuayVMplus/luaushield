@@ -86,7 +86,6 @@ export function buildLuauVmWrapper(encryptedB64, buildLayout, options = {}) {
   const profile = buildLayout.profile;
   const obfNum = createNumObfuscator(profile.compoundNumbers);
 
-  // Core stdlib + loader container (strictly < 40 locals in outer scope)
   const v = {
     bxor: id(), band: id(), rshift: id(), lshift: id(),
     schar: id(), sbyte: id(), tunpack: id(), tpack: id(),
@@ -99,7 +98,6 @@ export function buildLuauVmWrapper(encryptedB64, buildLayout, options = {}) {
     readVarInt: id(), readF64: id(), readProto: id(), wrapProto: id(),
   };
 
-  // Numeric slots inside loader state table v.M (0 extra locals!)
   const M_PAYLOAD = 1;
   const M_B64MAP = 2;
   const M_BYTES = 3;
@@ -112,14 +110,15 @@ export function buildLuauVmWrapper(encryptedB64, buildLayout, options = {}) {
   const M_SBOX = 10;
   const M_RC4 = 11;
 
-  // VM runner locals (reused across ALL dispatch handlers -> ZERO locals inside dispatch tree!)
   const L = {
     proto: id(), upvals: id(), K: id(), cOp: id(), cA: id(), cB: id(), cC: id(),
-    protos: id(), numParams: id(), isVararg: id(), maxReg: id(),
+    protos: id(), numParams: id(), isVararg: id(), maxReg: id(), pool: id(),
     R: id(), varargs: id(), varargCount: id(), args: id(),
     pc: id(), top: id(), op: id(), A: id(), B: id(), C: id(),
     i: id(), t1: id(), t2: id(), t3: id(), t4: id(),
   };
+
+  const recycleFrameLua = `${v.tclear}(${L.R}); if #${L.pool} < 8 then ${L.pool}[#${L.pool} + 1] = ${L.R} end`;
 
   function getHandlerBody(slot) {
     if (slot.kind === 'decoy') {
@@ -325,9 +324,9 @@ export function buildLuauVmWrapper(encryptedB64, buildLayout, options = {}) {
         return `${L.t2} = (${L.B} == -1) and (${L.top} - ${L.A}) or ${L.B}; if ${L.C} == 0 then if ${L.t2} > 0 then ${L.R}[${L.A}](${v.tunpack}(${L.R}, ${L.A} + 1, ${L.A} + ${L.t2})) else ${L.R}[${L.A}]() end elseif ${L.C} == 1 then if ${L.t2} > 0 then ${L.R}[${L.A}] = ${L.R}[${L.A}](${v.tunpack}(${L.R}, ${L.A} + 1, ${L.A} + ${L.t2})) else ${L.R}[${L.A}] = ${L.R}[${L.A}]() end else if ${L.t2} > 0 then ${L.t1} = ${v.tpack}(${L.R}[${L.A}](${v.tunpack}(${L.R}, ${L.A} + 1, ${L.A} + ${L.t2}))) else ${L.t1} = ${v.tpack}(${L.R}[${L.A}]()) end; if ${L.C} == -1 then ${L.t3} = ${L.t1}.n; for ${L.i} = 1, ${L.t3} do ${L.R}[${L.A} + ${L.i} - 1] = ${L.t1}[${L.i}] end; ${L.top} = ${L.A} + ${L.t3} - 1 else for ${L.i} = 1, ${L.C} do ${L.R}[${L.A} + ${L.i} - 1] = ${L.t1}[${L.i}] end end end`;
       case 'RETURN':
         if (ver === 1) {
-          return `if ${L.B} == 0 then return elseif ${L.B} == -1 then if ${L.top} >= ${L.A} then return ${v.tunpack}(${L.R}, ${L.A}, ${L.top}) else return end elseif ${L.B} == 1 then return ${L.R}[${L.A}] else return ${v.tunpack}(${L.R}, ${L.A}, ${L.A} + ${L.B} - 1) end`;
+          return `if ${L.B} == 0 then ${recycleFrameLua}; return elseif ${L.B} == -1 then if ${L.top} >= ${L.A} then return ${v.tunpack}(${L.R}, ${L.A}, ${L.top}) else ${recycleFrameLua}; return end elseif ${L.B} == 1 then ${L.t1} = ${L.R}[${L.A}]; ${recycleFrameLua}; return ${L.t1} else return ${v.tunpack}(${L.R}, ${L.A}, ${L.A} + ${L.B} - 1) end`;
         }
-        return `if ${L.B} == 0 then return elseif ${L.B} == 1 then return ${L.R}[${L.A}] elseif ${L.B} == -1 then if ${L.top} >= ${L.A} then return ${v.tunpack}(${L.R}, ${L.A}, ${L.top}) else return end else return ${v.tunpack}(${L.R}, ${L.A}, ${L.A} + ${L.B} - 1) end`;
+        return `if ${L.B} == 0 then ${recycleFrameLua}; return elseif ${L.B} == 1 then ${L.t1} = ${L.R}[${L.A}]; ${recycleFrameLua}; return ${L.t1} elseif ${L.B} == -1 then if ${L.top} >= ${L.A} then return ${v.tunpack}(${L.R}, ${L.A}, ${L.top}) else ${recycleFrameLua}; return end else return ${v.tunpack}(${L.R}, ${L.A}, ${L.A} + ${L.B} - 1) end`;
       case 'CLOSURE':
         return `${L.t1} = ${L.protos}[${L.B}]; ${L.t2} = ${L.t1}[${obfNum(S.uv)}]; ${L.t3} = ${v.tcreate}(#${L.t2}); for ${L.i} = 1, #${L.t2} do ${L.t4} = ${L.t2}[${L.i}]; if ${L.t4}[1] == 1 then ${L.t3}[${L.i}] = ${L.R}[${L.t4}[2]] else ${L.t3}[${L.i}] = ${L.upvals}[${L.t4}[2]] end end; ${L.R}[${L.A}] = ${v.wrapProto}(${L.t1}, ${L.t3})`;
       case 'VARARG':
@@ -337,7 +336,7 @@ export function buildLuauVmWrapper(encryptedB64, buildLayout, options = {}) {
       case 'FORLOOP':
         return `${L.t1} = ${L.R}[${L.A} + 2]; ${L.t2} = ${L.R}[${L.A}] + ${L.t1}; ${L.R}[${L.A}] = ${L.t2}; if (${L.t1} >= 0 and ${L.t2} <= ${L.R}[${L.A} + 1]) or (${L.t1} < 0 and ${L.t2} >= ${L.R}[${L.A} + 1]) then ${L.R}[${L.A} + 3] = ${L.t2}; ${L.pc} = ${L.B} end`;
       case 'FORGPREP':
-        return `if ${v.type}(${L.R}[${L.A}]) == "table" then ${L.t1} = ${v.getmt}(${L.R}[${L.A}]); if ${L.t1} and ${L.t1}.__iter then ${L.R}[${L.A}], ${L.R}[${L.A} + 1], ${L.R}[${L.A} + 2] = ${L.t1}.__iter(${L.R}[${L.A}]) elseif not (${L.t1} and ${L.t1}.__call) then ${L.R}[${L.A} + 1] = ${L.R}[${L.A}]; ${L.R}[${L.A}] = ${v.next}; ${L.R}[${L.A} + 2] = nil end end; ${L.pc} = ${L.B}`;
+        return `if ${v.type}(${L.R}[${L.A}]) == "table" then ${L.t1} = ${v.getmt}(${L.R}[${L.A}]); if ${v.type}(${L.t1}) == "table" and ${L.t1}.__iter then ${L.R}[${L.A}], ${L.R}[${L.A} + 1], ${L.R}[${L.A} + 2] = ${L.t1}.__iter(${L.R}[${L.A}]) elseif not (${v.type}(${L.t1}) == "table" and ${L.t1}.__call) then ${L.R}[${L.A} + 1] = ${L.R}[${L.A}]; ${L.R}[${L.A}] = ${v.next}; ${L.R}[${L.A} + 2] = nil end end; ${L.pc} = ${L.B}`;
       case 'FORGLOOP':
         return `${L.t1} = ${v.tpack}(${L.R}[${L.A}](${L.R}[${L.A} + 1], ${L.R}[${L.A} + 2])); if ${L.t1}[1] ~= nil then ${L.R}[${L.A} + 2] = ${L.t1}[1]; for ${L.i} = 1, ${L.C} do ${L.R}[${L.A} + 2 + ${L.i}] = ${L.t1}[${L.i}] end; ${L.pc} = ${L.B} end`;
       default:
@@ -345,7 +344,6 @@ export function buildLuauVmWrapper(encryptedB64, buildLayout, options = {}) {
     }
   }
 
-  // Frequency-weighted binary dispatch tree honoring buildLayout.hotSplit
   const sortedSlots = [...buildLayout.allSlots].sort((a, b) => a.id - b.id);
 
   function buildSubtree(lo, hi) {
@@ -370,16 +368,13 @@ export function buildLuauVmWrapper(encryptedB64, buildLayout, options = {}) {
     const { hotAtLow, pivot } = buildLayout.hotSplit;
     const lowTree = buildSubtree(0, pivot - 1);
     const highTree = buildSubtree(pivot, sortedSlots.length - 1);
-    if (hotAtLow) {
-      dispatchTreeLua = `if ${L.op} < ${obfNum(pivot)} then ${lowTree} else ${highTree} end`;
-    } else {
-      dispatchTreeLua = `if ${L.op} >= ${obfNum(pivot)} then ${highTree} else ${lowTree} end`;
-    }
+    dispatchTreeLua = hotAtLow
+      ? `if ${L.op} < ${obfNum(pivot)} then ${lowTree} else ${highTree} end`
+      : `if ${L.op} >= ${obfNum(pivot)} then ${highTree} else ${lowTree} end`;
   } else {
     dispatchTreeLua = buildSubtree(0, sortedSlots.length - 1);
   }
 
-  // Payload chunking + decoy injection
   const { chunksLua, orderLua } = splitAndShufflePayload(
     encryptedB64,
     profile.payloadTargetChunks,
@@ -387,7 +382,6 @@ export function buildLuauVmWrapper(encryptedB64, buildLayout, options = {}) {
     buildLayout.b64Alphabet,
   );
 
-  // XOR-masked Base64 alphabet and RC4 key
   const alphaEncLua = `{${buildLayout.b64Alphabet
     .split('')
     .map((ch) => obfNum(ch.charCodeAt(0) ^ buildLayout.alphaXorKey))
@@ -397,7 +391,6 @@ export function buildLuauVmWrapper(encryptedB64, buildLayout, options = {}) {
     .join(',')}}`;
   const { tags } = buildLayout;
 
-  // Randomized Control-Flow Flattening (CFF) state IDs for loader
   const uniqueStates = [];
   while (uniqueStates.length < 10) {
     const candidate = crypto.randomInt(1000, 99999);
@@ -522,12 +515,12 @@ export function buildLuauVmWrapper(encryptedB64, buildLayout, options = {}) {
     },
   ]);
 
+  const cffJoin = options.minify ? ' ' : '\n  ';
   const cffDispatchLua =
     cffCases
       .map((c, idx) => `${idx === 0 ? 'if' : 'elseif'} ${v.st} == ${obfNum(c.id)} then ${c.body}`)
-      .join('\n  ') + '\n  end';
+      .join(cffJoin) + (options.minify ? ' end' : '\n  end');
 
-  // Helper locals inside standalone functions (each strictly < 20 locals)
   const b64Str = id(), b64Map = id(), b64Len = id(), b64Out = id(), b64Idx = id(), b64I = id();
   const b64A = id(), b64B = id(), b64C = id(), b64D = id();
 
@@ -619,7 +612,7 @@ export function buildLuauVmWrapper(encryptedB64, buildLayout, options = {}) {
     `local ${v.tunpack}, ${v.tpack}, ${v.tcreate}, ${v.tclear}, ${v.tconcat} = table.unpack, table.pack, table.create, table.clear, table.concat`,
     `local ${v.mfloor}, ${v.mldexp} = math.floor, math.ldexp`,
     `local ${v.tonum}, ${v.tostr}, ${v.type}, ${v.getmt}, ${v.next} = tonumber, tostring, type, getmetatable, next`,
-    `local ${v.env} = (getfenv and getfenv(0)) or _G`,
+    `local ${v.env} = (getfenv and getfenv()) or _G`,
     `local ${v.M} = ${v.tcreate}(${obfNum(12)})`,
     `local ${v.st}, ${v.li}, ${v.lj}, ${v.lt1}, ${v.lt2}, ${v.lt3}, ${v.lt4}, ${v.lt5}`,
     `local ${v.decodeB64}, ${v.readByte}, ${v.readVarUint}, ${v.readVarInt}, ${v.readF64}, ${v.readProto}, ${v.wrapProto}`,
@@ -707,23 +700,27 @@ export function buildLuauVmWrapper(encryptedB64, buildLayout, options = {}) {
     `  local ${L.numParams} = ${L.proto}[${obfNum(S.numParams)}]`,
     `  local ${L.isVararg} = ${L.proto}[${obfNum(S.isVararg)}]`,
     `  local ${L.maxReg} = ${L.proto}[${obfNum(S.maxReg)}]`,
+    `  local ${L.pool} = ${L.proto}[${obfNum(S.pool)}]`,
     `  return function(...)`,
-    `    local ${L.R} = ${v.tcreate}(${L.maxReg} + ${obfNum(4)})`,
-    `    local ${L.args} = ${v.tpack}(...)`,
-    `    local ${L.varargs}, ${L.varargCount} = nil, 0`,
-    `    local ${L.pc}, ${L.top} = 1, 0`,
+    `    local ${L.R}, ${L.args}, ${L.varargs}`,
+    `    local ${L.varargCount}, ${L.pc}, ${L.top} = 0, 1, 0`,
     `    local ${L.op}, ${L.A}, ${L.B}, ${L.C}`,
     `    local ${L.i}, ${L.t1}, ${L.t2}, ${L.t3}, ${L.t4}`,
-    `    for ${L.i} = 1, ${L.numParams} do ${L.R}[${L.i}] = ${L.args}[${L.i}] end`,
-    `    if ${L.isVararg} ~= 0 then`,
-    `      ${L.varargCount} = ${L.args}.n - ${L.numParams}`,
-    `      if ${L.varargCount} < 0 then ${L.varargCount} = 0 end`,
-    `      ${L.varargs} = ${v.tcreate}(${L.varargCount})`,
-    `      for ${L.i} = 1, ${L.varargCount} do ${L.varargs}[${L.i}] = ${L.args}[${L.numParams} + ${L.i}] end`,
+    `    ${L.t1} = #${L.pool}`,
+    `    if ${L.t1} > 0 then ${L.R} = ${L.pool}[${L.t1}]; ${L.pool}[${L.t1}] = nil else ${L.R} = ${v.tcreate}(${L.maxReg} + ${obfNum(4)}) end`,
+    `    if ${L.numParams} > 0 or ${L.isVararg} ~= 0 then`,
+    `      ${L.args} = ${v.tpack}(...)`,
+    `      for ${L.i} = 1, ${L.numParams} do ${L.R}[${L.i}] = ${L.args}[${L.i}] end`,
+    `      if ${L.isVararg} ~= 0 then`,
+    `        ${L.varargCount} = ${L.args}.n - ${L.numParams}`,
+    `        if ${L.varargCount} < 0 then ${L.varargCount} = 0 end`,
+    `        ${L.varargs} = ${v.tcreate}(${L.varargCount})`,
+    `        for ${L.i} = 1, ${L.varargCount} do ${L.varargs}[${L.i}] = ${L.args}[${L.numParams} + ${L.i}] end`,
+    `      end`,
     `    end`,
     `    while true do`,
     `      ${L.op} = ${L.cOp}[${L.pc}]`,
-    `      if ${L.op} == nil then return end`,
+    `      if ${L.op} == nil then ${recycleFrameLua}; return end`,
     `      ${L.A} = ${L.cA}[${L.pc}]`,
     `      ${L.B} = ${L.cB}[${L.pc}]`,
     `      ${L.C} = ${L.cC}[${L.pc}]`,
