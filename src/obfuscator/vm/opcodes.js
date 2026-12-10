@@ -20,10 +20,15 @@ export const SUPER_OP_NAMES = Object.freeze([
   'FUSE_GETGF_GETF',
   'FUSE_SETFK2',
   'FUSE_GETF_SETF',
+  'FUSE_GETF_SELF',
+  'FUSE_NEWT_SETFK',
+  'FUSE_LOADN2',
+  'FUSE_GETF_CALL1',
 ]);
 
 export const OP_NAMES = [
   'LOADK',
+  'LOADN_VK',
   'LOADNIL',
   'LOADBOOL',
   'MOVE',
@@ -106,11 +111,15 @@ export const OP_NAMES = [
   'LOAD_MATH',
   'LOAD_BIT32',
   'LOAD_TBL',
-  // Self-modifying bytecode, dynamic key stepping & multi-VM bank switching
+  // Self-modifying bytecode, indirect jumps, dynamic key stepping & multi-VM bank switching
   'NOP',
   'KEY_STEP',
   'DECRYPT_BLK',
+  'UNPACK_INST',
   'VM_SWITCH',
+  'LOAD_PC_VK',
+  'JMP_REG',
+  'VK_OPAQUE',
   // Fused superinstructions (2 instructions executed in 1 dispatch)
   'FUSE_LOADK2',
   'FUSE_MOVE2',
@@ -118,25 +127,32 @@ export const OP_NAMES = [
   'FUSE_GETGF_GETF',
   'FUSE_SETFK2',
   'FUSE_GETF_SETF',
+  'FUSE_GETF_SELF',
+  'FUSE_NEWT_SETFK',
+  'FUSE_LOADN2',
+  'FUSE_GETF_CALL1',
 ];
 
-const POLY_OPS_NORMAL = ['LOADK', 'MOVE', 'CALL', 'JMP', 'GETGFIELD', 'SETFIELDK'];
+const POLY_OPS_NORMAL = [
+  'LOADK', 'LOADN_VK', 'MOVE', 'CALL', 'JMP', 'GETGFIELD', 'SETFIELDK', 'UNPACK_INST',
+];
 
 const POLY_OPS_HEAVY = [
-  'LOADK', 'MOVE', 'GETGLOBAL', 'GETFIELD', 'SETFIELD',
+  'LOADK', 'LOADN_VK', 'MOVE', 'GETGLOBAL', 'GETFIELD', 'SETFIELD',
   'SELF', 'GETGFIELD', 'GETGSELF', 'SETFIELDK', 'CALLG1',
   'ADD', 'SUB', 'MUL', 'ADDK', 'MULK',
-  'JMP', 'JMPF', 'CALL', 'RETURN', 'DECRYPT_BLK',
+  'JMP', 'JMPF', 'CALL', 'RETURN',
+  'DECRYPT_BLK', 'UNPACK_INST', 'LOAD_PC_VK', 'JMP_REG',
 ];
 
 const POLY_OPS_MAX = [
-  'LOADK', 'MOVE', 'GETUPVAL', 'GETGLOBAL', 'SETGLOBAL',
+  'LOADK', 'LOADN_VK', 'MOVE', 'GETUPVAL', 'GETGLOBAL', 'SETGLOBAL',
   'GETFIELD', 'SETFIELD', 'GETTABLE', 'SETTABLE', 'NEWTABLE',
   'SELF', 'GETGFIELD', 'GETGSELF', 'SETFIELDK', 'CALLG1',
   'ADD', 'SUB', 'MUL', 'DIV', 'MOD', 'ADDK', 'SUBK', 'MULK',
   'CONCAT', 'EQ', 'NEQ', 'LT', 'LE', 'JMP', 'JMPF', 'JMPT',
   'EQKJMPF', 'NEQKJMPF', 'CALL', 'CALL1', 'CALLUV1', 'RETURN',
-  'DECRYPT_BLK', 'VM_SWITCH',
+  'DECRYPT_BLK', 'UNPACK_INST', 'VM_SWITCH', 'LOAD_PC_VK', 'JMP_REG',
 ];
 
 export const VM_DENSITY_PROFILES = Object.freeze({
@@ -153,7 +169,7 @@ export const VM_DENSITY_PROFILES = Object.freeze({
     fakeProtoInstRange: [10, 18],
     fakeProtoConstRange: [5, 10],
     childFakeProtoChance: 0,
-    maxOpaqueBlocks: 2,
+    maxOpaqueBlocks: 3,
     opaqueJunkRange: [6, 10],
     rootDeadTailRange: [12, 18],
     childDeadTailRange: [4, 8],
@@ -166,6 +182,11 @@ export const VM_DENSITY_PROFILES = Object.freeze({
     shuffleBlocks: true,
     enableBlockEncrypt: true,
     minBlockEncryptLen: 3,
+    enableInstUnpack: true,
+    instUnpackChance: 25,
+    enableIndirectJumps: true,
+    indirectJumpChance: 55,
+    enableVkNum: true,
     keyStepCount: 1,
     enableSuperinst: true,
     enableMacroCompress: true,
@@ -184,7 +205,7 @@ export const VM_DENSITY_PROFILES = Object.freeze({
     fakeProtoInstRange: [16, 30],
     fakeProtoConstRange: [8, 16],
     childFakeProtoChance: 15,
-    maxOpaqueBlocks: 5,
+    maxOpaqueBlocks: 6,
     opaqueJunkRange: [10, 18],
     rootDeadTailRange: [26, 40],
     childDeadTailRange: [8, 16],
@@ -197,6 +218,11 @@ export const VM_DENSITY_PROFILES = Object.freeze({
     shuffleBlocks: true,
     enableBlockEncrypt: true,
     minBlockEncryptLen: 2,
+    enableInstUnpack: true,
+    instUnpackChance: 40,
+    enableIndirectJumps: true,
+    indirectJumpChance: 80,
+    enableVkNum: true,
     keyStepCount: 2,
     enableSuperinst: true,
     enableMacroCompress: true,
@@ -228,6 +254,11 @@ export const VM_DENSITY_PROFILES = Object.freeze({
     shuffleBlocks: true,
     enableBlockEncrypt: true,
     minBlockEncryptLen: 2,
+    enableInstUnpack: true,
+    instUnpackChance: 55,
+    enableIndirectJumps: true,
+    indirectJumpChance: 95,
+    enableVkNum: true,
     keyStepCount: 3,
     enableSuperinst: true,
     enableMacroCompress: true,
@@ -352,7 +383,6 @@ function buildVmBank(bankIndex, stateId, profile, polySet) {
     return limit === 1 ? list[0] : list[crypto.randomInt(0, limit)];
   }
 
-  // colPerm[0] = index in [c0,c1,c2,c3] holding opcode; colPerm[1..3] = phys operand arrays
   const colPerm = shuffleArray([0, 1, 2, 3]);
 
   return {
@@ -373,6 +403,7 @@ export function createBuildLayout(rawDensity = 'heavy') {
   const profile = VM_DENSITY_PROFILES[density];
   const polySet = new Set(profile.polyOps);
 
+  // Bank state IDs strictly < 1024 (fits 10-bit vk mask cleanly)
   const bankStateIds = [];
   while (bankStateIds.length < profile.vmBanks) {
     const cand = crypto.randomInt(107, 983);
@@ -381,7 +412,6 @@ export function createBuildLayout(rawDensity = 'heavy') {
 
   const vmBanks = bankStateIds.map((stId, idx) => buildVmBank(idx, stId, profile, polySet));
 
-  // Ensure each bank uses a distinct opcode column where possible (up to 4 columns)
   const opCols = shuffleArray([0, 1, 2, 3]);
   vmBanks.forEach((bank, idx) => {
     const opCol = opCols[idx % 4];
@@ -458,7 +488,6 @@ export function createBuildLayout(rawDensity = 'heavy') {
     density,
     profile,
     vmBanks,
-    // Backward-compatible aliases pointing to Bank 0
     allSlots: vmBanks[0].allSlots,
     opAliases: vmBanks[0].opAliases,
     decoySlots: vmBanks[0].decoySlots,
@@ -518,7 +547,7 @@ export function createBuildLayout(rawDensity = 'heavy') {
 
 /**
  * Assigns final opcode IDs independently per VM bank (with frequency-weighted hot/cold split)
- * and patches every instruction's final numeric opcode + bank switch state IDs.
+ * and patches every instruction's final numeric opcode.
  */
 export function finalizeOpcodeLayout(buildLayout, mainProto) {
   const { vmBanks } = buildLayout;
@@ -566,9 +595,6 @@ export function finalizeOpcodeLayout(buildLayout, mainProto) {
         inst.op = bank.allSlots[dSlot].id;
       } else {
         inst.op = bank.allSlots[inst.slot].id;
-      }
-      if (inst.opName === 'VM_SWITCH' && typeof inst.targetVmIdx === 'number') {
-        inst.a = vmBanks[inst.targetVmIdx].stateId;
       }
     }
     for (const child of proto.protos) {
