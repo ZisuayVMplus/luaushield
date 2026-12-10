@@ -80,29 +80,38 @@ function shuffleArray(arr) {
   return copy;
 }
 
-export function buildLuauVmWrapper(encryptedB64, buildLayout, options = {}) {
+export function buildLuauVmWrapper(encryptedB85, buildLayout, options = {}) {
   const id = createIdentGenerator();
   const S = buildLayout.protoSlots;
   const profile = buildLayout.profile;
   const obfNum = createNumObfuscator(profile.compoundNumbers);
 
-  // Core stdlib + loader container (strictly < 40 locals in outer scope)
+  // Core stdlib + loader container (39 locals total in outer scope, well under Luau's 200-local limit)
   const v = {
-    bxor: id(), band: id(), rshift: id(), lshift: id(),
-    schar: id(), sbyte: id(), tunpack: id(), tpack: id(),
-    tcreate: id(), tclear: id(), tconcat: id(), mfloor: id(),
-    mldexp: id(), tonum: id(), tostr: id(), type: id(),
-    getmt: id(), next: id(), env: id(),
+    schar: id(), sbyte: id(), env: id(), decBoot: id(),
+    bxor: id(), band: id(), rshift: id(), lshift: id(), lrotate: id(),
+    tunpack: id(), tpack: id(), tcreate: id(), tclear: id(), tconcat: id(),
+    mfloor: id(), mldexp: id(),
+    tonum: id(), tostr: id(), type: id(), getmt: id(), next: id(), dbgInfo: id(),
     M: id(), st: id(), li: id(), lj: id(),
     lt1: id(), lt2: id(), lt3: id(), lt4: id(), lt5: id(),
-    decodeB64: id(), readByte: id(), readVarUint: id(),
+    decodeB85: id(), readByte: id(), readVarUint: id(),
     readVarInt: id(), readF64: id(), decStr: id(),
     readProto: id(), wrapProto: id(),
   };
 
+  function encBootStr(str) {
+    const k = crypto.randomInt(17, 140);
+    const nums = [];
+    for (let i = 0; i < str.length; i++) {
+      nums.push(obfNum(str.charCodeAt(i) + k + (i + 1)));
+    }
+    return `${v.decBoot}({${nums.join(',')}}, ${obfNum(k)})`;
+  }
+
   // Numeric slots inside loader state table v.M (0 extra locals)
   const M_PAYLOAD = 1;
-  const M_B64MAP = 2;
+  const M_B85MAP = 2;
   const M_BYTES = 3;
   const M_RAWLEN = 4;
   const M_INVSBOX = 5;
@@ -414,15 +423,15 @@ export function buildLuauVmWrapper(encryptedB64, buildLayout, options = {}) {
     dispatchTreeLua = buildSubtree(0, sortedSlots.length - 1);
   }
 
-  // Payload chunking + decoy injection
+  // Payload chunking + decoy injection using Base85 alphabet
   const { chunksLua, orderLua } = splitAndShufflePayload(
-    encryptedB64,
+    encryptedB85,
     profile.payloadTargetChunks,
     profile.decoyPayloadChunks,
-    buildLayout.b64Alphabet,
+    buildLayout.b85Alphabet,
   );
 
-  const alphaEncLua = `{${buildLayout.b64Alphabet
+  const alphaEncLua = `{${buildLayout.b85Alphabet
     .split('')
     .map((ch) => obfNum(ch.charCodeAt(0) ^ buildLayout.alphaXorKey))
     .join(',')}}`;
@@ -441,8 +450,8 @@ export function buildLuauVmWrapper(encryptedB64, buildLayout, options = {}) {
   }
   const [
     ST_REASSEMBLE,
-    ST_B64MAP,
-    ST_DECODE_B64,
+    ST_B85MAP,
+    ST_DECODE_B85,
     ST_BUILD_SBOX,
     ST_RC4_KSA,
     ST_DECRYPT,
@@ -454,10 +463,14 @@ export function buildLuauVmWrapper(encryptedB64, buildLayout, options = {}) {
   ] = uniqueStates;
 
   const charProbe = crypto.randomInt(65, 120);
-  const hookCheckExpr =
+  const antiTamperLua =
     options.antiTamper !== false
-      ? `, ${v.bxor}(${v.bxor}(${obfNum(buildLayout.hookA)}, ${obfNum(buildLayout.hookB)}), ${obfNum(buildLayout.hookExp)}), ${v.bxor}(${v.sbyte}(${v.schar}(${obfNum(charProbe)})), ${obfNum(charProbe)})`
-      : '';
+      ? [
+          `${v.lt3} = 0`,
+          `if ${v.bxor}(${v.bxor}(${obfNum(buildLayout.hookA)}, ${obfNum(buildLayout.hookB)}), ${obfNum(buildLayout.hookExp)}) ~= 0 or ${v.sbyte}(${v.schar}(${obfNum(charProbe)})) ~= ${obfNum(charProbe)} then ${v.lt3} = ${obfNum(buildLayout.hookBadDelta)} end`,
+          `if ${v.dbgInfo} then ${v.lt4} = ${encBootStr('s')}; ${v.lt5} = ${encBootStr('[C]')}; if ${v.dbgInfo}(${v.bxor}, ${v.lt4}) ~= ${v.lt5} or ${v.dbgInfo}(${v.schar}, ${v.lt4}) ~= ${v.lt5} or ${v.dbgInfo}(${v.sbyte}, ${v.lt4}) ~= ${v.lt5} or ${v.dbgInfo}(${v.tconcat}, ${v.lt4}) ~= ${v.lt5} then ${v.lt3} = ${v.bxor}(${v.lt3}, ${obfNum(buildLayout.hookBadDelta)}) end end`,
+        ].join('; ')
+      : `${v.lt3} = 0`;
 
   const realCffCases = [
     {
@@ -469,28 +482,28 @@ export function buildLuauVmWrapper(encryptedB64, buildLayout, options = {}) {
         `for ${v.li} = 1, #${v.lt2} do ${v.lt3}[${v.li}] = ${v.lt1}[${v.lt2}[${v.li}]] end`,
         `${v.M}[${obfNum(M_PAYLOAD)}] = ${v.tconcat}(${v.lt3})`,
         `${v.tclear}(${v.lt1}); ${v.tclear}(${v.lt2}); ${v.tclear}(${v.lt3})`,
-        `${v.st} = ${obfNum(ST_B64MAP)}`,
+        `${v.st} = ${obfNum(ST_B85MAP)}`,
       ].join('; '),
     },
     {
-      id: ST_B64MAP,
+      id: ST_B85MAP,
       body: [
         `${v.lt1} = ${alphaEncLua}`,
         `${v.lt2} = ${v.tcreate}(256)`,
-        `for ${v.li} = 1, 64 do ${v.lt2}[${v.bxor}(${v.lt1}[${v.li}], ${obfNum(buildLayout.alphaXorKey)})] = ${v.li} - 1 end`,
+        `for ${v.li} = 1, 85 do ${v.lt2}[${v.bxor}(${v.lt1}[${v.li}], ${obfNum(buildLayout.alphaXorKey)})] = ${v.li} - 1 end`,
         `${v.tclear}(${v.lt1})`,
-        `${v.M}[${obfNum(M_B64MAP)}] = ${v.lt2}`,
-        `${v.st} = ${obfNum(ST_DECODE_B64)}`,
+        `${v.M}[${obfNum(M_B85MAP)}] = ${v.lt2}`,
+        `${v.st} = ${obfNum(ST_DECODE_B85)}`,
       ].join('; '),
     },
     {
-      id: ST_DECODE_B64,
+      id: ST_DECODE_B85,
       body: [
-        `${v.lt1}, ${v.lt2} = ${v.decodeB64}(${v.M}[${obfNum(M_PAYLOAD)}], ${v.M}[${obfNum(M_B64MAP)}])`,
+        `${v.lt1}, ${v.lt2} = ${v.decodeB85}(${v.M}[${obfNum(M_PAYLOAD)}], ${v.M}[${obfNum(M_B85MAP)}])`,
         `${v.M}[${obfNum(M_BYTES)}] = ${v.lt1}`,
         `${v.M}[${obfNum(M_RAWLEN)}] = ${v.lt2}`,
         `${v.M}[${obfNum(M_PAYLOAD)}] = nil`,
-        `${v.tclear}(${v.M}[${obfNum(M_B64MAP)}])`,
+        `${v.tclear}(${v.M}[${obfNum(M_B85MAP)}])`,
         `${v.st} = ${obfNum(ST_BUILD_SBOX)}`,
       ].join('; '),
     },
@@ -536,11 +549,17 @@ export function buildLuauVmWrapper(encryptedB64, buildLayout, options = {}) {
       id: ST_CHECKSUM,
       body: [
         `${v.lt1} = ${v.M}[${obfNum(M_BYTES)}]`,
-        `${v.lt2} = 0; ${v.lt3} = 0`,
-        `for ${v.li} = 1, ${v.M}[${obfNum(M_RAWLEN)}] do ${v.lj} = ${v.lt1}[${v.li}]; ${v.lt4} = ${v.li} - 1; ${v.lt2} = (${v.lt2} + ${v.lj} * ((${v.lt4} % 17) + 1)) % 256; ${v.lt3} = (${v.lt3} + ${v.bxor}(${v.lj}, (${v.lt4} * 7) % 256)) % 256 end`,
-        `${v.M}[${obfNum(M_DISPMASK)}] = ${v.bxor}(${obfNum(buildLayout.storedDispMask)}, ${v.lt2}${hookCheckExpr})`,
-        `${v.M}[${obfNum(M_ARGKEY)}] = ${v.bxor}(${obfNum(buildLayout.storedArgKey)}, ${v.lt3})`,
-        `${v.M}[${obfNum(M_STRKEY)}] = ${v.bxor}(${obfNum(buildLayout.storedStrKey)}, (${v.lt2} + ${v.lt3}) % 256)`,
+        `${v.lt2} = ${obfNum(buildLayout.arxSeed)}`,
+        `for ${v.li} = 1, ${v.M}[${obfNum(M_RAWLEN)}] do ${v.lj} = (${v.lt1}[${v.li}] + (((${v.li} - 1) * 13) % 256)) % 256; ${v.lt2} = ${v.bxor}(${v.lt2}, ${v.lj}); ${v.lt2} = (${v.lt2} * ${obfNum(buildLayout.arxMul)}) % 4294967296; ${v.lt2} = (${v.lt2} + ${obfNum(buildLayout.arxAdd)}) % 4294967296; ${v.lt2} = ${v.lrotate}(${v.lt2}, ${obfNum(buildLayout.arxRot1)}) end`,
+        `${v.lt2} = ${v.bxor}(${v.lt2}, ${v.rshift}(${v.lt2}, ${obfNum(buildLayout.arxShift2)}))`,
+        `${v.lt2} = (${v.lt2} * ${obfNum(buildLayout.arxMul)}) % 4294967296`,
+        `${v.lt2} = ${v.bxor}(${v.lt2}, ${obfNum(buildLayout.arxFinalWord)})`,
+        `if ${v.lt2} == 0 then ${v.lt2} = ${obfNum(buildLayout.arxFallback)} end`,
+        antiTamperLua,
+        `${v.lt2} = ${v.bxor}(${v.lt2}, ${obfNum(buildLayout.hookToken)}, ${v.lt3})`,
+        `${v.M}[${obfNum(M_DISPMASK)}] = ${v.bxor}(${obfNum(buildLayout.storedDispMask)}, ${v.band}(${v.lt2}, 255))`,
+        `${v.M}[${obfNum(M_ARGKEY)}] = ${v.bxor}(${obfNum(buildLayout.storedArgKey)}, ${v.band}(${v.rshift}(${v.lt2}, 8), 255))`,
+        `${v.M}[${obfNum(M_STRKEY)}] = ${v.bxor}(${obfNum(buildLayout.storedStrKey)}, ${v.band}(${v.rshift}(${v.lt2}, 16), 255))`,
         `${v.M}[${obfNum(M_POS)}] = 1`,
         `${v.st} = ${obfNum(ST_DESERIALIZE)}`,
       ].join('; '),
@@ -556,6 +575,7 @@ export function buildLuauVmWrapper(encryptedB64, buildLayout, options = {}) {
         `${v.tclear}(${v.M}[${obfNum(M_SBOX)}])`,
         `${v.tclear}(${v.M}[${obfNum(M_INVSBOX)}])`,
         `${v.tclear}(${v.M}[${obfNum(M_RC4)}])`,
+        `${v.decBoot} = nil`,
         `${v.st} = ${obfNum(ST_DONE)}`,
       ].join('; '),
     },
@@ -580,8 +600,9 @@ export function buildLuauVmWrapper(encryptedB64, buildLayout, options = {}) {
       .join(cffJoin) + (options.minify ? ' else break end' : '\n  else break\n  end');
 
   // Helper locals inside standalone functions (each strictly < 20 locals)
-  const b64Str = id(), b64Map = id(), b64Len = id(), b64Out = id(), b64Idx = id(), b64I = id();
-  const b64A = id(), b64B = id(), b64C = id(), b64D = id();
+  const dbArr = id(), dbKey = id(), dbOut = id(), dbI = id();
+  const b85Str = id(), b85Map = id(), b85Len = id(), b85Out = id(), b85Idx = id(), b85I = id();
+  const b85Rem = id(), b85Val = id(), b85D0 = id(), b85D1 = id(), b85D2 = id(), b85D3 = id();
 
   const rbPos = id();
   const vuRes = id(), vuShift = id(), vuByte = id();
@@ -669,37 +690,55 @@ export function buildLuauVmWrapper(encryptedB64, buildLayout, options = {}) {
 
   const lines = [
     `return (function(...)`,
-    `local ${v.bxor}, ${v.band}, ${v.rshift}, ${v.lshift} = bit32.bxor, bit32.band, bit32.rshift, bit32.lshift`,
-    `local ${v.schar}, ${v.sbyte} = string.char, string.byte`,
-    `local ${v.tunpack}, ${v.tpack}, ${v.tcreate}, ${v.tclear}, ${v.tconcat} = table.unpack, table.pack, table.create, table.clear, table.concat`,
-    `local ${v.mfloor}, ${v.mldexp} = math.floor, math.ldexp`,
-    `local ${v.tonum}, ${v.tostr}, ${v.type}, ${v.getmt}, ${v.next} = tonumber, tostring, type, getmetatable, next`,
+    `local ${v.schar}, ${v.sbyte} = ("").char, ("").byte`,
     `local ${v.env} = (getfenv and getfenv()) or _G`,
-    `local ${v.M} = ${v.tcreate}(${obfNum(12)})`,
+    `local ${v.decBoot} = function(${dbArr}, ${dbKey}) local ${dbOut} = "" for ${dbI} = 1, #${dbArr} do ${dbOut} = ${dbOut} .. ${v.schar}(${dbArr}[${dbI}] - ${dbKey} - ${dbI}) end return ${dbOut} end`,
     `local ${v.st}, ${v.li}, ${v.lj}, ${v.lt1}, ${v.lt2}, ${v.lt3}, ${v.lt4}, ${v.lt5}`,
-    `local ${v.decodeB64}, ${v.readByte}, ${v.readVarUint}, ${v.readVarInt}, ${v.readF64}, ${v.decStr}, ${v.readProto}, ${v.wrapProto}`,
+    `${v.lt1} = ${v.env}[${encBootStr('bit32')}]`,
+    `local ${v.bxor}, ${v.band}, ${v.rshift}, ${v.lshift}, ${v.lrotate} = ${v.lt1}[${encBootStr('bxor')}], ${v.lt1}[${encBootStr('band')}], ${v.lt1}[${encBootStr('rshift')}], ${v.lt1}[${encBootStr('lshift')}], ${v.lt1}[${encBootStr('lrotate')}]`,
+    `${v.lt1} = ${v.env}[${encBootStr('table')}]`,
+    `local ${v.tunpack}, ${v.tpack}, ${v.tcreate}, ${v.tclear}, ${v.tconcat} = ${v.lt1}[${encBootStr('unpack')}], ${v.lt1}[${encBootStr('pack')}], ${v.lt1}[${encBootStr('create')}], ${v.lt1}[${encBootStr('clear')}], ${v.lt1}[${encBootStr('concat')}]`,
+    `${v.lt1} = ${v.env}[${encBootStr('math')}]`,
+    `local ${v.mfloor}, ${v.mldexp} = ${v.lt1}[${encBootStr('floor')}], ${v.lt1}[${encBootStr('ldexp')}]`,
+    `local ${v.tonum}, ${v.tostr}, ${v.type}, ${v.getmt}, ${v.next} = ${v.env}[${encBootStr('tonumber')}], ${v.env}[${encBootStr('tostring')}], ${v.env}[${encBootStr('type')}], ${v.env}[${encBootStr('getmetatable')}], ${v.env}[${encBootStr('next')}]`,
+    `${v.lt1} = ${v.env}[${encBootStr('debug')}]`,
+    `local ${v.dbgInfo} = (${v.type}(${v.lt1}) == ${encBootStr('table')}) and ${v.lt1}[${encBootStr('info')}] or nil`,
+    `local ${v.M} = ${v.tcreate}(${obfNum(12)})`,
+    `local ${v.decodeB85}, ${v.readByte}, ${v.readVarUint}, ${v.readVarInt}, ${v.readF64}, ${v.decStr}, ${v.readProto}, ${v.wrapProto}`,
 
-    `${v.decodeB64} = function(${b64Str}, ${b64Map})`,
-    `  local ${b64Len} = #${b64Str}`,
-    `  local ${b64Out} = ${v.tcreate}(${v.mfloor}(${b64Len} * 3 / 4) + 2)`,
-    `  local ${b64Idx}, ${b64I} = 0, 1`,
-    `  while ${b64I} <= ${b64Len} do`,
-    `    local ${b64A} = ${b64Map}[${v.sbyte}(${b64Str}, ${b64I})]`,
-    `    local ${b64B} = (${b64I} + 1 <= ${b64Len}) and ${b64Map}[${v.sbyte}(${b64Str}, ${b64I} + 1)] or nil`,
-    `    local ${b64C} = (${b64I} + 2 <= ${b64Len}) and ${b64Map}[${v.sbyte}(${b64Str}, ${b64I} + 2)] or nil`,
-    `    local ${b64D} = (${b64I} + 3 <= ${b64Len}) and ${b64Map}[${v.sbyte}(${b64Str}, ${b64I} + 3)] or nil`,
-    `    if ${b64A} and ${b64B} then`,
-    `      ${b64Idx} = ${b64Idx} + 1; ${b64Out}[${b64Idx}] = ${v.lshift}(${b64A}, 2) + ${v.rshift}(${b64B}, 4)`,
-    `      if ${b64C} then`,
-    `        ${b64Idx} = ${b64Idx} + 1; ${b64Out}[${b64Idx}] = ${v.band}(${v.lshift}(${b64B}, 4) + ${v.rshift}(${b64C}, 2), 255)`,
-    `        if ${b64D} then`,
-    `          ${b64Idx} = ${b64Idx} + 1; ${b64Out}[${b64Idx}] = ${v.band}(${v.lshift}(${b64C}, 6) + ${b64D}, 255)`,
+    `${v.decodeB85} = function(${b85Str}, ${b85Map})`,
+    `  local ${b85Len} = #${b85Str}`,
+    `  local ${b85Out} = ${v.tcreate}(${v.mfloor}(${b85Len} * 4 / 5) + 4)`,
+    `  local ${b85Idx}, ${b85I} = 0, 1`,
+    `  while ${b85I} <= ${b85Len} do`,
+    `    local ${b85Rem} = ${b85Len} - ${b85I} + 1`,
+    `    if ${b85Rem} >= 5 then`,
+    `      local ${b85Val} = (((${b85Map}[${v.sbyte}(${b85Str}, ${b85I})] * 85 + ${b85Map}[${v.sbyte}(${b85Str}, ${b85I} + 1)]) * 85 + ${b85Map}[${v.sbyte}(${b85Str}, ${b85I} + 2)]) * 85 + ${b85Map}[${v.sbyte}(${b85Str}, ${b85I} + 3)]) * 85 + ${b85Map}[${v.sbyte}(${b85Str}, ${b85I} + 4)]`,
+    `      ${b85Out}[${b85Idx} + 1] = ${v.band}(${v.rshift}(${b85Val}, 24), 255)`,
+    `      ${b85Out}[${b85Idx} + 2] = ${v.band}(${v.rshift}(${b85Val}, 16), 255)`,
+    `      ${b85Out}[${b85Idx} + 3] = ${v.band}(${v.rshift}(${b85Val}, 8), 255)`,
+    `      ${b85Out}[${b85Idx} + 4] = ${v.band}(${b85Val}, 255)`,
+    `      ${b85Idx} = ${b85Idx} + 4`,
+    `      ${b85I} = ${b85I} + 5`,
+    `    elseif ${b85Rem} >= 2 then`,
+    `      local ${b85D0} = ${b85Map}[${v.sbyte}(${b85Str}, ${b85I})]`,
+    `      local ${b85D1} = ${b85Map}[${v.sbyte}(${b85Str}, ${b85I} + 1)]`,
+    `      local ${b85D2} = (${b85Rem} >= 3) and ${b85Map}[${v.sbyte}(${b85Str}, ${b85I} + 2)] or 84`,
+    `      local ${b85D3} = (${b85Rem} >= 4) and ${b85Map}[${v.sbyte}(${b85Str}, ${b85I} + 3)] or 84`,
+    `      local ${b85Val} = (((${b85D0} * 85 + ${b85D1}) * 85 + ${b85D2}) * 85 + ${b85D3}) * 85 + 84`,
+    `      ${b85Idx} = ${b85Idx} + 1; ${b85Out}[${b85Idx}] = ${v.band}(${v.rshift}(${b85Val}, 24), 255)`,
+    `      if ${b85Rem} >= 3 then`,
+    `        ${b85Idx} = ${b85Idx} + 1; ${b85Out}[${b85Idx}] = ${v.band}(${v.rshift}(${b85Val}, 16), 255)`,
+    `        if ${b85Rem} >= 4 then`,
+    `          ${b85Idx} = ${b85Idx} + 1; ${b85Out}[${b85Idx}] = ${v.band}(${v.rshift}(${b85Val}, 8), 255)`,
     `        end`,
     `      end`,
+    `      break`,
+    `    else`,
+    `      break`,
     `    end`,
-    `    ${b64I} = ${b64I} + 4`,
     `  end`,
-    `  return ${b64Out}, ${b64Idx}`,
+    `  return ${b85Out}, ${b85Idx}`,
     `end`,
 
     `${v.readByte} = function()`,
