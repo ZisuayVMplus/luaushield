@@ -20,7 +20,7 @@ function encodeCustomBase64(uint8, alphabet, padChar) {
 
 export function serializeAndEncryptBytecode(mainProto, buildLayout) {
   const bytes = [];
-  const { tags } = buildLayout;
+  const { tags, allSlots } = buildLayout;
 
   function writeByte(b) {
     bytes.push(b & 0xff);
@@ -47,7 +47,6 @@ export function serializeAndEncryptBytecode(mainProto, buildLayout) {
   }
 
   function writeProto(proto) {
-    // Unique per-prototype cipher key so no two functions share opcode/string encoding
     const protoKey = crypto.randomInt(1, 255);
 
     for (const field of buildLayout.headerOrder) {
@@ -91,10 +90,18 @@ export function serializeAndEncryptBytecode(mainProto, buildLayout) {
           const opMask =
             (buildLayout.dispMask + protoKey + ((pc * buildLayout.opStep) & 0xff)) & 0xff;
           writeByte(inst.op ^ opMask);
+
+          // Per-slot operand lane permutation (A/B/C scrambled uniquely per opcode slot)
+          const perm = allSlots[inst.slot].perm;
+          const phys = [0, 0, 0];
+          phys[perm[0]] = inst.a;
+          phys[perm[1]] = inst.b;
+          phys[perm[2]] = inst.c;
+
           const rOff = (pc * buildLayout.argStep + protoKey) % 127;
-          writeVarInt(inst.a + buildLayout.aOff + buildLayout.argKey + rOff);
-          writeVarInt(inst.b + buildLayout.bOff - buildLayout.argKey - rOff);
-          writeVarInt(inst.c + buildLayout.cOff + buildLayout.argKey + ((rOff * 3) % 97));
+          writeVarInt(phys[0] + buildLayout.aOff + buildLayout.argKey + rOff);
+          writeVarInt(phys[1] + buildLayout.bOff - buildLayout.argKey - rOff);
+          writeVarInt(phys[2] + buildLayout.cOff + buildLayout.argKey + ((rOff * 3) % 97));
         }
       } else if (section === 'upvalues') {
         writeVarUint(proto.upvalues.length);
@@ -113,7 +120,7 @@ export function serializeAndEncryptBytecode(mainProto, buildLayout) {
 
   writeProto(mainProto);
 
-  // Dual integrity checksums coupled to opcode mask and operand offset key
+  // Triple integrity checksum binding dispMask, argKey, and lazy string key
   let csum1 = 0;
   let csum2 = 0;
   for (let i = 0; i < bytes.length; i++) {
@@ -123,6 +130,7 @@ export function serializeAndEncryptBytecode(mainProto, buildLayout) {
   }
   buildLayout.storedDispMask = buildLayout.dispMask ^ csum1;
   buildLayout.storedArgKey = buildLayout.argKey ^ csum2;
+  buildLayout.storedStrKey = buildLayout.strKey ^ ((csum1 + csum2) & 0xff);
 
   // Layer 1: Dynamic Fisher-Yates S-Box
   const sbox = new Uint8Array(256);
