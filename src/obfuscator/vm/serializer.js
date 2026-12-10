@@ -1,5 +1,24 @@
+function encodeCustomBase64(uint8, alphabet, padChar) {
+  let out = '';
+  const len = uint8.length;
+  for (let i = 0; i < len; i += 3) {
+    const b0 = uint8[i];
+    const has1 = i + 1 < len;
+    const has2 = i + 2 < len;
+    const b1 = has1 ? uint8[i + 1] : 0;
+    const b2 = has2 ? uint8[i + 2] : 0;
+    const triple = (b0 << 16) | (b1 << 8) | b2;
+    out += alphabet[(triple >>> 18) & 63];
+    out += alphabet[(triple >>> 12) & 63];
+    out += has1 ? alphabet[(triple >>> 6) & 63] : padChar;
+    out += has2 ? alphabet[triple & 63] : padChar;
+  }
+  return out;
+}
+
 export function serializeAndEncryptBytecode(mainProto, buildLayout) {
   const bytes = [];
+  const { tags } = buildLayout;
 
   function writeByte(b) {
     bytes.push(b & 0xff);
@@ -15,7 +34,6 @@ export function serializeAndEncryptBytecode(mainProto, buildLayout) {
   }
 
   function writeVarInt(n) {
-    // ZigZag encoding for signed integers (handles -1 for MULTIRES cleanly)
     const zigzag = (n << 1) ^ (n >> 31);
     writeVarUint(zigzag >>> 0);
   }
@@ -27,60 +45,96 @@ export function serializeAndEncryptBytecode(mainProto, buildLayout) {
   }
 
   function writeProto(proto) {
-    writeVarUint(proto.numParams);
-    writeByte(proto.isVararg ? 1 : 0);
-    writeVarUint(proto.maxReg);
+    // Shuffled header fields per build
+    for (const field of buildLayout.headerOrder) {
+      if (field === 'numParams') writeVarUint(proto.numParams);
+      else if (field === 'isVararg') writeByte(proto.isVararg ? 1 : 0);
+      else if (field === 'maxReg') writeVarUint(proto.maxReg);
+    }
 
-    // Constants
-    writeVarUint(proto.consts.length);
-    for (const c of proto.consts) {
-      if (c.type === 'nil') {
-        writeByte(0);
-      } else if (c.type === 'bool') {
-        writeByte(c.value ? 1 : 2);
-      } else if (c.type === 'num') {
-        writeByte(3);
-        writeFloat64(c.value);
-      } else if (c.type === 'str') {
-        writeByte(4);
-        writeVarUint(c.bytes.length);
-        for (const b of c.bytes) writeByte(b);
+    // Shuffled sections per build
+    for (const section of buildLayout.sectionOrder) {
+      if (section === 'consts') {
+        writeVarUint(proto.consts.length);
+        for (let ci = 1; ci <= proto.consts.length; ci++) {
+          const c = proto.consts[ci - 1];
+          if (c.type === 'nil') {
+            writeByte(tags.nil);
+          } else if (c.type === 'bool') {
+            writeByte(c.value ? tags.true : tags.false);
+          } else if (c.type === 'num') {
+            writeByte(tags.num);
+            writeFloat64(c.value);
+          } else if (c.type === 'str') {
+            writeByte(tags.str);
+            writeVarUint(c.bytes.length);
+            for (let j = 0; j < c.bytes.length; j++) {
+              const sk = (buildLayout.strKey + ci * buildLayout.strIdxStep + j * buildLayout.strPosStep) & 0xff;
+              writeByte(c.bytes[j] ^ sk);
+            }
+          }
+        }
+      } else if (section === 'code') {
+        writeVarUint(proto.code.length);
+        for (let idx = 0; idx < proto.code.length; idx++) {
+          const pc = idx + 1;
+          const inst = proto.code[idx];
+          const opMask = (buildLayout.dispMask + ((pc * buildLayout.opStep) & 0xff)) & 0xff;
+          writeByte(inst.op ^ opMask);
+          const rOff = (pc * buildLayout.argStep) % 127;
+          writeVarInt(inst.a + buildLayout.aOff + rOff);
+          writeVarInt(inst.b + buildLayout.bOff - rOff);
+          writeVarInt(inst.c + buildLayout.cOff + ((rOff * 3) % 97));
+        }
+      } else if (section === 'upvalues') {
+        writeVarUint(proto.upvalues.length);
+        for (const uv of proto.upvalues) {
+          writeByte(uv.inStack ? 1 : 0);
+          writeVarUint(uv.index);
+        }
+      } else if (section === 'protos') {
+        writeVarUint(proto.protos.length);
+        for (const child of proto.protos) {
+          writeProto(child);
+        }
       }
-    }
-
-    // Instructions
-    writeVarUint(proto.code.length);
-    for (const inst of proto.code) {
-      writeByte(inst.op ^ buildLayout.dispatchMask);
-      writeVarInt(inst.a);
-      writeVarInt(inst.b);
-      writeVarInt(inst.c);
-    }
-
-    // Upvalue descriptors
-    writeVarUint(proto.upvalues.length);
-    for (const uv of proto.upvalues) {
-      writeByte(uv.inStack ? 1 : 0);
-      writeVarUint(uv.index);
-    }
-
-    // Child protos
-    writeVarUint(proto.protos.length);
-    for (const child of proto.protos) {
-      writeProto(child);
     }
   }
 
   writeProto(mainProto);
 
-  // Rolling LCG + XOR stream encryption
-  let state = buildLayout.seed >>> 0;
-  const encrypted = new Uint8Array(bytes.length);
+  // Compute integrity checksum over plaintext bytecode & couple it to dispMask
+  let csum = 0;
   for (let i = 0; i < bytes.length; i++) {
-    state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
-    const keyByte = ((state >>> 16) ^ buildLayout.xorKey ^ (i & 0xff)) & 0xff;
-    encrypted[i] = bytes[i] ^ keyByte;
+    csum = (csum + bytes[i] * ((i % 17) + 1)) % 256;
+  }
+  buildLayout.storedDispMask = buildLayout.dispMask ^ csum;
+
+  // Build dynamic Fisher-Yates S-Box (exact 53-bit integer arithmetic)
+  const sbox = new Uint8Array(256);
+  for (let i = 0; i < 256; i++) sbox[i] = i;
+  let s = buildLayout.sboxSeed;
+  for (let i = 255; i >= 1; i--) {
+    s = (s * buildLayout.sboxMul + buildLayout.sboxInc) % 4294967296;
+    const j = s % (i + 1);
+    const tmp = sbox[i];
+    sbox[i] = sbox[j];
+    sbox[j] = tmp;
   }
 
-  return Buffer.from(encrypted).toString('base64');
+  // Layer 2: S-Box substitution + LCG stream + CBC byte-chaining
+  let state = buildLayout.streamSeed;
+  let prev = buildLayout.iv;
+  const encrypted = new Uint8Array(bytes.length);
+  for (let i = 0; i < bytes.length; i++) {
+    state = (state * buildLayout.streamMul + buildLayout.streamInc) % 4294967296;
+    const k1 = Math.floor(state / 65536) & 0xff;
+    const k2 = (i * buildLayout.stepMul) & 0xff;
+    const keyByte = k1 ^ buildLayout.xorKey ^ prev ^ k2;
+    const cipherByte = sbox[bytes[i]] ^ keyByte;
+    encrypted[i] = cipherByte;
+    prev = cipherByte;
+  }
+
+  return encodeCustomBase64(encrypted, buildLayout.b64Alphabet, buildLayout.b64Pad);
 }
