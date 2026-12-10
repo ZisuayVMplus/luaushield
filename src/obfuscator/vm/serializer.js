@@ -1,3 +1,5 @@
+import crypto from 'node:crypto';
+
 function encodeCustomBase64(uint8, alphabet, padChar) {
   let out = '';
   const len = uint8.length;
@@ -45,14 +47,16 @@ export function serializeAndEncryptBytecode(mainProto, buildLayout) {
   }
 
   function writeProto(proto) {
-    // Shuffled header fields per build
+    // Unique per-prototype cipher key so no two functions share opcode/string encoding
+    const protoKey = crypto.randomInt(1, 255);
+
     for (const field of buildLayout.headerOrder) {
       if (field === 'numParams') writeVarUint(proto.numParams);
       else if (field === 'isVararg') writeByte(proto.isVararg ? 1 : 0);
       else if (field === 'maxReg') writeVarUint(proto.maxReg);
+      else if (field === 'protoKey') writeByte(protoKey ^ buildLayout.dispMask);
     }
 
-    // Shuffled sections per build
     for (const section of buildLayout.sectionOrder) {
       if (section === 'consts') {
         writeVarUint(proto.consts.length);
@@ -69,7 +73,12 @@ export function serializeAndEncryptBytecode(mainProto, buildLayout) {
             writeByte(tags.str);
             writeVarUint(c.bytes.length);
             for (let j = 0; j < c.bytes.length; j++) {
-              const sk = (buildLayout.strKey + ci * buildLayout.strIdxStep + j * buildLayout.strPosStep) & 0xff;
+              const sk =
+                (buildLayout.strKey +
+                  protoKey +
+                  ci * buildLayout.strIdxStep +
+                  j * buildLayout.strPosStep) &
+                0xff;
               writeByte(c.bytes[j] ^ sk);
             }
           }
@@ -79,12 +88,13 @@ export function serializeAndEncryptBytecode(mainProto, buildLayout) {
         for (let idx = 0; idx < proto.code.length; idx++) {
           const pc = idx + 1;
           const inst = proto.code[idx];
-          const opMask = (buildLayout.dispMask + ((pc * buildLayout.opStep) & 0xff)) & 0xff;
+          const opMask =
+            (buildLayout.dispMask + protoKey + ((pc * buildLayout.opStep) & 0xff)) & 0xff;
           writeByte(inst.op ^ opMask);
-          const rOff = (pc * buildLayout.argStep) % 127;
-          writeVarInt(inst.a + buildLayout.aOff + rOff);
-          writeVarInt(inst.b + buildLayout.bOff - rOff);
-          writeVarInt(inst.c + buildLayout.cOff + ((rOff * 3) % 97));
+          const rOff = (pc * buildLayout.argStep + protoKey) % 127;
+          writeVarInt(inst.a + buildLayout.aOff + buildLayout.argKey + rOff);
+          writeVarInt(inst.b + buildLayout.bOff - buildLayout.argKey - rOff);
+          writeVarInt(inst.c + buildLayout.cOff + buildLayout.argKey + ((rOff * 3) % 97));
         }
       } else if (section === 'upvalues') {
         writeVarUint(proto.upvalues.length);
@@ -103,14 +113,18 @@ export function serializeAndEncryptBytecode(mainProto, buildLayout) {
 
   writeProto(mainProto);
 
-  // Compute integrity checksum over plaintext bytecode & couple it to dispMask
-  let csum = 0;
+  // Dual integrity checksums coupled to opcode mask and operand offset key
+  let csum1 = 0;
+  let csum2 = 0;
   for (let i = 0; i < bytes.length; i++) {
-    csum = (csum + bytes[i] * ((i % 17) + 1)) % 256;
+    const b = bytes[i];
+    csum1 = (csum1 + b * ((i % 17) + 1)) % 256;
+    csum2 = (csum2 + (b ^ ((i * 7) & 0xff))) % 256;
   }
-  buildLayout.storedDispMask = buildLayout.dispMask ^ csum;
+  buildLayout.storedDispMask = buildLayout.dispMask ^ csum1;
+  buildLayout.storedArgKey = buildLayout.argKey ^ csum2;
 
-  // Build dynamic Fisher-Yates S-Box (exact 53-bit integer arithmetic)
+  // Layer 1: Dynamic Fisher-Yates S-Box
   const sbox = new Uint8Array(256);
   for (let i = 0; i < 256; i++) sbox[i] = i;
   let s = buildLayout.sboxSeed;
@@ -122,15 +136,33 @@ export function serializeAndEncryptBytecode(mainProto, buildLayout) {
     sbox[j] = tmp;
   }
 
-  // Layer 2: S-Box substitution + LCG stream + CBC byte-chaining
-  let state = buildLayout.streamSeed;
+  // Layer 2: RC4 KSA
+  const rc4S = new Uint8Array(256);
+  for (let i = 0; i < 256; i++) rc4S[i] = i;
+  let rj = 0;
+  const rc4Key = buildLayout.rc4Key;
+  for (let i = 0; i < 256; i++) {
+    rj = (rj + rc4S[i] + rc4Key[i % rc4Key.length]) & 0xff;
+    const tmp = rc4S[i];
+    rc4S[i] = rc4S[rj];
+    rc4S[rj] = tmp;
+  }
+
+  // Layer 3: S-Box + RC4 PRGA + CBC byte-chaining
+  let ri = 0;
+  rj = 0;
   let prev = buildLayout.iv;
   const encrypted = new Uint8Array(bytes.length);
   for (let i = 0; i < bytes.length; i++) {
-    state = (state * buildLayout.streamMul + buildLayout.streamInc) % 4294967296;
-    const k1 = Math.floor(state / 65536) & 0xff;
+    ri = (ri + 1) & 0xff;
+    rj = (rj + rc4S[ri]) & 0xff;
+    const tmp = rc4S[ri];
+    rc4S[ri] = rc4S[rj];
+    rc4S[rj] = tmp;
+    const rk = rc4S[(rc4S[ri] + rc4S[rj]) & 0xff];
+
     const k2 = (i * buildLayout.stepMul) & 0xff;
-    const keyByte = k1 ^ buildLayout.xorKey ^ prev ^ k2;
+    const keyByte = rk ^ buildLayout.xorKey ^ prev ^ k2;
     const cipherByte = sbox[bytes[i]] ^ keyByte;
     encrypted[i] = cipherByte;
     prev = cipherByte;
