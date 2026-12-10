@@ -1,4 +1,8 @@
+import crypto from 'node:crypto';
 import { xorshift29 } from './opcodes.js';
+
+// Expected Luau debug.info(cFn, "s") signature for "[C]" (bytes 91, 67, 93 + length 3 << 24)
+const C_CLOSURE_SIG = ((91 * 65536 + 67 * 256 + 93) ^ (3 << 24)) >>> 0;
 
 function encodeCustomBase85(uint8, alphabet) {
   let out = '';
@@ -77,9 +81,19 @@ function computeArxIntegrityHash(bytes, buildLayout) {
     arxShift2,
     arxFinalWord,
     arxFallback,
+    hookA,
+    hookB,
     hookToken,
   } = buildLayout;
 
+  function mixWord(state, word) {
+    let x = (state ^ (word >>> 0)) >>> 0;
+    x = (x * arxMul) % 4294967296;
+    x = ((x << arxRot1) | (x >>> (32 - arxRot1))) >>> 0;
+    return x >>> 0;
+  }
+
+  // Stage 1: Rolling 32-bit ARX + FNV-1a pass over bytecode buffer
   let h = arxSeed >>> 0;
   for (let i = 0; i < bytes.length; i++) {
     const mixedByte = (bytes[i] + ((i * 13) & 0xff)) & 0xff;
@@ -89,6 +103,7 @@ function computeArxIntegrityHash(bytes, buildLayout) {
     h = ((h << arxRot1) | (h >>> (32 - arxRot1))) >>> 0;
   }
 
+  // Stage 2: Finalization + Zero-Value Fallback
   h = (h ^ (h >>> arxShift2)) >>> 0;
   h = (h * arxMul) % 4294967296;
   h = (h ^ arxFinalWord) >>> 0;
@@ -96,12 +111,31 @@ function computeArxIntegrityHash(bytes, buildLayout) {
     h = arxFallback >>> 0;
   }
 
+  // Derive runtime mask for ASCII "s" (115) from intermediate hash (no string literal in wrapper)
+  const charProbe = crypto.randomInt(65, 120);
+  buildLayout.arxSMask = (h & 0xff) ^ 115;
+  buildLayout.charProbe = charProbe;
+
+  // Stage 3: Branchless Data-Flow Anti-Tamper Probes (deleting any probe corrupts all keys)
+  h = mixWord(h, (hookA ^ hookB) >>> 0);
+  h = mixWord(h, charProbe >>> 0);
+  h = mixWord(h, C_CLOSURE_SIG);
+  h = mixWord(h, C_CLOSURE_SIG);
+  h = mixWord(h, C_CLOSURE_SIG);
+
   return (h ^ hookToken) >>> 0;
 }
 
 export function serializeAndEncryptBytecode(mainProto, buildLayout) {
   const bytes = [];
   const { tags, vmBanks, colOff, colSign, profile } = buildLayout;
+
+  // Per-build rolling accumulator bound to every deserialized prototype's metadata
+  const protoMixSeed = crypto.randomInt(0x100000, 0x1fffffff);
+  const protoMixMul = 2 * crypto.randomInt(32768, 262140) + 1;
+  buildLayout.protoMixSeed = protoMixSeed;
+  buildLayout.protoMixMul = protoMixMul;
+  let protoMix = protoMixSeed >>> 0;
 
   function writeByte(b) {
     bytes.push(b & 0xff);
@@ -233,20 +267,25 @@ export function serializeAndEncryptBytecode(mainProto, buildLayout) {
         }
       }
     }
+
+    // Post-order prototype metadata fold (matches Luau readProto)
+    const pTag =
+      (protoKey * 65537 + proto.code.length * 257 + proto.maxReg * 17 + proto.numParams) %
+      4294967296;
+    protoMix = ((protoMix ^ pTag) >>> 0);
+    protoMix = (protoMix * protoMixMul) % 4294967296;
   }
 
   writeProto(mainProto);
 
-  // 32-bit ARX + FNV-1a Integrity Mixer binding dispMask, argKey, strKey, and 29-bit vKey
+  // Split key derivation: dispMask/argKey before readProto; strKey/vKey after readProto + protoMix
   const integrityHash = computeArxIntegrityHash(bytes, buildLayout);
-  const h0 = integrityHash & 0xff;
-  const h1 = (integrityHash >>> 8) & 0xff;
-  const h2 = (integrityHash >>> 16) & 0xff;
+  const finalKeyWord = (integrityHash ^ protoMix) >>> 0;
 
-  buildLayout.storedDispMask = buildLayout.dispMask ^ h0;
-  buildLayout.storedArgKey = buildLayout.argKey ^ h1;
-  buildLayout.storedStrKey = buildLayout.strKey ^ h2;
-  buildLayout.storedVKey = (buildLayout.vKey ^ (integrityHash & 0x1fffffff)) >>> 0;
+  buildLayout.storedDispMask = buildLayout.dispMask ^ (integrityHash & 0xff);
+  buildLayout.storedArgKey = buildLayout.argKey ^ ((integrityHash >>> 8) & 0xff);
+  buildLayout.storedStrKey = buildLayout.strKey ^ ((finalKeyWord >>> 16) & 0xff);
+  buildLayout.storedVKey = (buildLayout.vKey ^ (finalKeyWord & 0x1fffffff)) >>> 0;
 
   // Layer 1: Dynamic Fisher-Yates S-Box
   const sbox = new Uint8Array(256);
