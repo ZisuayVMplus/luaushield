@@ -86,6 +86,7 @@ export function buildLuauVmWrapper(encryptedB64, buildLayout, options = {}) {
   const profile = buildLayout.profile;
   const obfNum = createNumObfuscator(profile.compoundNumbers);
 
+  // Core stdlib + loader container (strictly < 40 locals in outer scope)
   const v = {
     bxor: id(), band: id(), rshift: id(), lshift: id(),
     schar: id(), sbyte: id(), tunpack: id(), tpack: id(),
@@ -95,9 +96,11 @@ export function buildLuauVmWrapper(encryptedB64, buildLayout, options = {}) {
     M: id(), st: id(), li: id(), lj: id(),
     lt1: id(), lt2: id(), lt3: id(), lt4: id(), lt5: id(),
     decodeB64: id(), readByte: id(), readVarUint: id(),
-    readVarInt: id(), readF64: id(), readProto: id(), wrapProto: id(),
+    readVarInt: id(), readF64: id(), decStr: id(),
+    readProto: id(), wrapProto: id(),
   };
 
+  // Numeric slots inside loader state table v.M (0 extra locals)
   const M_PAYLOAD = 1;
   const M_B64MAP = 2;
   const M_BYTES = 3;
@@ -109,38 +112,49 @@ export function buildLuauVmWrapper(encryptedB64, buildLayout, options = {}) {
   const M_MAIN = 9;
   const M_SBOX = 10;
   const M_RC4 = 11;
+  const M_STRKEY = 12;
 
+  // VM runner locals (reused across ALL dispatch handlers -> ZERO locals inside dispatch tree)
   const L = {
-    proto: id(), upvals: id(), K: id(), cOp: id(), cA: id(), cB: id(), cC: id(),
-    protos: id(), numParams: id(), isVararg: id(), maxReg: id(), pool: id(),
+    proto: id(), upvals: id(), K: id(), KS: id(), pKey: id(),
+    cOp: id(), cA: id(), cB: id(), cC: id(),
+    protos: id(), numParams: id(), isVararg: id(), maxReg: id(),
     R: id(), varargs: id(), varargCount: id(), args: id(),
     pc: id(), top: id(), op: id(), A: id(), B: id(), C: id(),
     i: id(), t1: id(), t2: id(), t3: id(), t4: id(),
   };
 
-  const recycleFrameLua = `${v.tclear}(${L.R}); if #${L.pool} < 8 then ${L.pool}[#${L.pool} + 1] = ${L.R} end`;
+  // O(1) cached access with lazy string decryption (only decrypts strings when actually executed)
+  const getK = (idxExpr) => `(${L.K}[${idxExpr}] or ${v.decStr}(${L.K}, ${L.KS}, ${L.pKey}, ${idxExpr}))`;
 
   function getHandlerBody(slot) {
+    // Map logical A/B/C through this slot's unique operand lane permutation
+    const lanes = [L.A, L.B, L.C];
+    const perm = slot.perm || [0, 1, 2];
+    const sA = lanes[perm[0]];
+    const sB = lanes[perm[1]];
+    const sC = lanes[perm[2]];
+
     if (slot.kind === 'decoy') {
       const decoys = [
-        `${L.R}[${L.A}] = ${v.bxor}(${L.R}[${L.B}] or 0, ${L.R}[${L.C}] or 0)`,
-        `${L.t1} = ${L.R}[${L.B}]; ${L.R}[${L.A}] = ${L.t1}`,
-        `if ${L.A} < 0 then ${L.pc} = ${L.pc} + 1 end`,
-        `${L.R}[${L.A}] = (${L.R}[${L.B}] == ${L.R}[${L.C}])`,
-        `${L.R}[${L.A}] = (${L.R}[${L.B}] or 0) + (${L.R}[${L.C}] or 0)`,
-        `${L.R}[${L.A}] = (${L.R}[${L.B}] or 0) - (${L.R}[${L.C}] or 0)`,
-        `${L.R}[${L.A}] = not ${L.R}[${L.B}]`,
-        `${L.t1} = ${L.K}[${L.B}]; ${L.R}[${L.A}] = ${L.t1}`,
-        `${L.R}[${L.A}] = {}`,
-        `${L.t1} = ${L.R}[${L.B}]; if ${L.t1} == nil then ${L.R}[${L.A}] = nil end`,
-        `${L.R}[${L.A}] = ${v.band}(${L.R}[${L.B}] or 0, ${L.R}[${L.C}] or 0)`,
-        `if ${L.R}[${L.A}] ~= ${L.R}[${L.A}] then ${L.pc} = ${L.B} end`,
-        `${L.R}[${L.A}] = ${L.R}[${L.B}]`,
+        `${L.R}[${sA}] = ${v.bxor}(${L.R}[${sB}] or 0, ${L.R}[${sC}] or 0)`,
+        `${L.t1} = ${L.R}[${sB}]; ${L.R}[${sA}] = ${L.t1}`,
+        `if ${sA} < 0 then ${L.pc} = ${L.pc} + 1 end`,
+        `${L.R}[${sA}] = (${L.R}[${sB}] == ${L.R}[${sC}])`,
+        `${L.R}[${sA}] = (${L.R}[${sB}] or 0) + (${L.R}[${sC}] or 0)`,
+        `${L.R}[${sA}] = (${L.R}[${sB}] or 0) - (${L.R}[${sC}] or 0)`,
+        `${L.R}[${sA}] = not ${L.R}[${sB}]`,
+        `${L.t1} = ${L.K}[${sB}]; ${L.R}[${sA}] = ${L.t1}`,
+        `${L.R}[${sA}] = {}`,
+        `${L.t1} = ${L.R}[${sB}]; if ${L.t1} == nil then ${L.R}[${sA}] = nil end`,
+        `${L.R}[${sA}] = ${v.band}(${L.R}[${sB}] or 0, ${L.R}[${sC}] or 0)`,
+        `if ${L.R}[${sA}] ~= ${L.R}[${sA}] then ${L.pc} = ${sB} end`,
+        `${L.R}[${sA}] = ${L.R}[${sB}]`,
         `${L.top} = ${L.top}`,
-        `${L.t1} = ${v.lshift}(${L.B}, 1); ${L.R}[${L.A}] = ${L.t1}`,
-        `${L.t1} = ${v.rshift}(${L.C}, 1); ${L.R}[${L.A}] = ${L.t1}`,
-        `if ${L.B} < -99999 then ${L.pc} = ${L.C} end`,
-        `${L.R}[${L.A}] = (${L.R}[${L.B}] ~= ${L.R}[${L.C}])`,
+        `${L.t1} = ${v.lshift}(${sB}, 1); ${L.R}[${sA}] = ${L.t1}`,
+        `${L.t1} = ${v.rshift}(${sC}, 1); ${L.R}[${sA}] = ${L.t1}`,
+        `if ${sB} < -99999 then ${L.pc} = ${sC} end`,
+        `${L.R}[${sA}] = (${L.R}[${sB}] ~= ${L.R}[${sC}])`,
       ];
       return decoys[slot.variant % decoys.length];
     }
@@ -148,202 +162,227 @@ export function buildLuauVmWrapper(encryptedB64, buildLayout, options = {}) {
     const ver = slot.variant;
     switch (slot.name) {
       case 'LOADK':
-        if (ver === 1) return `${L.t1} = ${L.K}[${L.B}]; ${L.R}[${L.A}] = ${L.t1}`;
-        if (ver === 2) return `${L.t1} = ${L.B}; ${L.R}[${L.A}] = ${L.K}[${L.t1}]`;
-        return `${L.R}[${L.A}] = ${L.K}[${L.B}]`;
+        if (ver === 1) return `${L.t1} = ${getK(sB)}; ${L.R}[${sA}] = ${L.t1}`;
+        if (ver === 2) return `${L.t1} = ${sB}; ${L.R}[${sA}] = ${getK(L.t1)}`;
+        return `${L.R}[${sA}] = ${getK(sB)}`;
       case 'LOADNIL':
-        return `for ${L.i} = ${L.A}, ${L.A} + ${L.B} - 1 do ${L.R}[${L.i}] = nil end`;
+        return `for ${L.i} = ${sA}, ${sA} + ${sB} - 1 do ${L.R}[${L.i}] = nil end`;
       case 'LOADBOOL':
-        return `${L.R}[${L.A}] = (${L.B} ~= 0); if ${L.C} ~= 0 then ${L.pc} = ${L.pc} + 1 end`;
+        return `${L.R}[${sA}] = (${sB} ~= 0); if ${sC} ~= 0 then ${L.pc} = ${L.pc} + 1 end`;
       case 'MOVE':
-        if (ver === 1) return `${L.t1} = ${L.R}[${L.B}]; ${L.R}[${L.A}] = ${L.t1}`;
-        if (ver === 2) return `${L.t1} = ${L.B}; ${L.R}[${L.A}] = ${L.R}[${L.t1}]`;
-        return `${L.R}[${L.A}] = ${L.R}[${L.B}]`;
+        if (ver === 1) return `${L.t1} = ${L.R}[${sB}]; ${L.R}[${sA}] = ${L.t1}`;
+        if (ver === 2) return `${L.t1} = ${sB}; ${L.R}[${sA}] = ${L.R}[${L.t1}]`;
+        return `${L.R}[${sA}] = ${L.R}[${sB}]`;
       case 'NEWBOX':
-        return `${L.R}[${L.A}] = { ${L.R}[${L.B}] }`;
+        return `${L.R}[${sA}] = { ${L.R}[${sB}] }`;
       case 'GETBOX':
-        return `${L.R}[${L.A}] = ${L.R}[${L.B}][1]`;
+        return `${L.R}[${sA}] = ${L.R}[${sB}][1]`;
       case 'SETBOX':
-        return `${L.R}[${L.B}][1] = ${L.R}[${L.A}]`;
+        return `${L.R}[${sB}][1] = ${L.R}[${sA}]`;
       case 'GETUPVAL':
-        if (ver === 1) return `${L.t1} = ${L.upvals}[${L.B}]; ${L.R}[${L.A}] = ${L.t1}`;
-        if (ver === 2) return `${L.t1} = ${L.B}; ${L.R}[${L.A}] = ${L.upvals}[${L.t1}]`;
-        return `${L.R}[${L.A}] = ${L.upvals}[${L.B}]`;
+        if (ver === 1) return `${L.t1} = ${L.upvals}[${sB}]; ${L.R}[${sA}] = ${L.t1}`;
+        if (ver === 2) return `${L.t1} = ${sB}; ${L.R}[${sA}] = ${L.upvals}[${L.t1}]`;
+        return `${L.R}[${sA}] = ${L.upvals}[${sB}]`;
       case 'GETUPVALB':
-        return `${L.R}[${L.A}] = ${L.upvals}[${L.B}][1]`;
+        return `${L.R}[${sA}] = ${L.upvals}[${sB}][1]`;
       case 'SETUPVAL':
-        return `${L.upvals}[${L.B}][1] = ${L.R}[${L.A}]`;
+        return `${L.upvals}[${sB}][1] = ${L.R}[${sA}]`;
       case 'GETGLOBAL':
-        if (ver === 1) return `${L.t1} = ${L.K}[${L.B}]; ${L.R}[${L.A}] = ${v.env}[${L.t1}]`;
-        if (ver === 2) return `${L.t1} = ${L.B}; ${L.R}[${L.A}] = ${v.env}[${L.K}[${L.t1}]]`;
-        return `${L.R}[${L.A}] = ${v.env}[${L.K}[${L.B}]]`;
+        if (ver === 1) return `${L.t1} = ${getK(sB)}; ${L.R}[${sA}] = ${v.env}[${L.t1}]`;
+        if (ver === 2) return `${L.t1} = ${sB}; ${L.R}[${sA}] = ${v.env}[${getK(L.t1)}]`;
+        return `${L.R}[${sA}] = ${v.env}[${getK(sB)}]`;
       case 'SETGLOBAL':
-        if (ver === 1) return `${L.t1} = ${L.K}[${L.B}]; ${v.env}[${L.t1}] = ${L.R}[${L.A}]`;
-        if (ver === 2) return `${L.t1} = ${L.R}[${L.A}]; ${v.env}[${L.K}[${L.B}]] = ${L.t1}`;
-        return `${v.env}[${L.K}[${L.B}]] = ${L.R}[${L.A}]`;
+        if (ver === 1) return `${L.t1} = ${getK(sB)}; ${v.env}[${L.t1}] = ${L.R}[${sA}]`;
+        if (ver === 2) return `${L.t1} = ${L.R}[${sA}]; ${v.env}[${getK(sB)}] = ${L.t1}`;
+        return `${v.env}[${getK(sB)}] = ${L.R}[${sA}]`;
       case 'NEWTABLE':
-        if (ver === 1) return `${L.t1} = {}; ${L.R}[${L.A}] = ${L.t1}`;
-        if (ver === 2) return `${L.R}[${L.A}] = ${v.tcreate}(0)`;
-        return `${L.R}[${L.A}] = {}`;
+        if (ver === 1) return `${L.t1} = {}; ${L.R}[${sA}] = ${L.t1}`;
+        if (ver === 2) return `${L.R}[${sA}] = ${v.tcreate}(0)`;
+        return `${L.R}[${sA}] = {}`;
       case 'GETTABLE':
-        if (ver === 1) return `${L.t1} = ${L.R}[${L.B}]; ${L.R}[${L.A}] = ${L.t1}[${L.R}[${L.C}]]`;
-        if (ver === 2) return `${L.t1} = ${L.R}[${L.C}]; ${L.R}[${L.A}] = ${L.R}[${L.B}][${L.t1}]`;
-        return `${L.R}[${L.A}] = ${L.R}[${L.B}][${L.R}[${L.C}]]`;
+        if (ver === 1) return `${L.t1} = ${L.R}[${sB}]; ${L.R}[${sA}] = ${L.t1}[${L.R}[${sC}]]`;
+        if (ver === 2) return `${L.t1} = ${L.R}[${sC}]; ${L.R}[${sA}] = ${L.R}[${sB}][${L.t1}]`;
+        return `${L.R}[${sA}] = ${L.R}[${sB}][${L.R}[${sC}]]`;
       case 'SETTABLE':
-        if (ver === 1) return `${L.t1} = ${L.R}[${L.A}]; ${L.t1}[${L.R}[${L.B}]] = ${L.R}[${L.C}]`;
-        if (ver === 2) return `${L.t1} = ${L.R}[${L.B}]; ${L.R}[${L.A}][${L.t1}] = ${L.R}[${L.C}]`;
-        return `${L.R}[${L.A}][${L.R}[${L.B}]] = ${L.R}[${L.C}]`;
+        if (ver === 1) return `${L.t1} = ${L.R}[${sA}]; ${L.t1}[${L.R}[${sB}]] = ${L.R}[${sC}]`;
+        if (ver === 2) return `${L.t1} = ${L.R}[${sB}]; ${L.R}[${sA}][${L.t1}] = ${L.R}[${sC}]`;
+        return `${L.R}[${sA}][${L.R}[${sB}]] = ${L.R}[${sC}]`;
       case 'GETFIELD':
-        if (ver === 1) return `${L.t1} = ${L.R}[${L.B}]; ${L.R}[${L.A}] = ${L.t1}[${L.K}[${L.C}]]`;
-        if (ver === 2) return `${L.t1} = ${L.K}[${L.C}]; ${L.R}[${L.A}] = ${L.R}[${L.B}][${L.t1}]`;
-        return `${L.R}[${L.A}] = ${L.R}[${L.B}][${L.K}[${L.C}]]`;
+        if (ver === 1) return `${L.t1} = ${L.R}[${sB}]; ${L.R}[${sA}] = ${L.t1}[${getK(sC)}]`;
+        if (ver === 2) return `${L.t1} = ${getK(sC)}; ${L.R}[${sA}] = ${L.R}[${sB}][${L.t1}]`;
+        return `${L.R}[${sA}] = ${L.R}[${sB}][${getK(sC)}]`;
       case 'SETFIELD':
-        if (ver === 1) return `${L.t1} = ${L.R}[${L.A}]; ${L.t1}[${L.K}[${L.B}]] = ${L.R}[${L.C}]`;
-        if (ver === 2) return `${L.t1} = ${L.K}[${L.B}]; ${L.R}[${L.A}][${L.t1}] = ${L.R}[${L.C}]`;
-        return `${L.R}[${L.A}][${L.K}[${L.B}]] = ${L.R}[${L.C}]`;
+        if (ver === 1) return `${L.t1} = ${L.R}[${sA}]; ${L.t1}[${getK(sB)}] = ${L.R}[${sC}]`;
+        if (ver === 2) return `${L.t1} = ${getK(sB)}; ${L.R}[${sA}][${L.t1}] = ${L.R}[${sC}]`;
+        return `${L.R}[${sA}][${getK(sB)}] = ${L.R}[${sC}]`;
       case 'SETLIST':
-        return `${L.t1} = ${L.R}[${L.A}]; ${L.t2} = (${L.B} == -1) and (${L.top} - ${L.A}) or ${L.B}; for ${L.i} = 1, ${L.t2} do ${L.t1}[${L.C} + ${L.i} - 1] = ${L.R}[${L.A} + ${L.i}] end`;
+        return `${L.t1} = ${L.R}[${sA}]; ${L.t2} = (${sB} == -1) and (${L.top} - ${sA}) or ${sB}; for ${L.i} = 1, ${L.t2} do ${L.t1}[${sC} + ${L.i} - 1] = ${L.R}[${sA} + ${L.i}] end`;
       case 'SELF':
-        if (ver === 1) return `${L.t1} = ${L.R}[${L.B}]; ${L.R}[${L.A}] = ${L.t1}[${L.K}[${L.C}]]; ${L.R}[${L.A} + 1] = ${L.t1}`;
-        if (ver === 2) return `${L.t1} = ${L.R}[${L.B}]; ${L.t2} = ${L.K}[${L.C}]; ${L.R}[${L.A} + 1] = ${L.t1}; ${L.R}[${L.A}] = ${L.t1}[${L.t2}]`;
-        return `${L.t1} = ${L.R}[${L.B}]; ${L.R}[${L.A} + 1] = ${L.t1}; ${L.R}[${L.A}] = ${L.t1}[${L.K}[${L.C}]]`;
+        if (ver === 1) return `${L.t1} = ${L.R}[${sB}]; ${L.R}[${sA}] = ${L.t1}[${getK(sC)}]; ${L.R}[${sA} + 1] = ${L.t1}`;
+        if (ver === 2) return `${L.t1} = ${L.R}[${sB}]; ${L.t2} = ${getK(sC)}; ${L.R}[${sA} + 1] = ${L.t1}; ${L.R}[${sA}] = ${L.t1}[${L.t2}]`;
+        return `${L.t1} = ${L.R}[${sB}]; ${L.R}[${sA} + 1] = ${L.t1}; ${L.R}[${sA}] = ${L.t1}[${getK(sC)}]`;
+      case 'GETGFIELD':
+        if (ver === 1) return `${L.t1} = ${v.env}[${getK(sB)}]; ${L.R}[${sA}] = ${L.t1}[${getK(sC)}]`;
+        if (ver === 2) return `${L.t1} = ${getK(sC)}; ${L.R}[${sA}] = ${v.env}[${getK(sB)}][${L.t1}]`;
+        return `${L.R}[${sA}] = ${v.env}[${getK(sB)}][${getK(sC)}]`;
+      case 'GETGSELF':
+        if (ver === 1) return `${L.t1} = ${v.env}[${getK(sB)}]; ${L.R}[${sA}] = ${L.t1}[${getK(sC)}]; ${L.R}[${sA} + 1] = ${L.t1}`;
+        if (ver === 2) return `${L.t1} = ${v.env}[${getK(sB)}]; ${L.t2} = ${getK(sC)}; ${L.R}[${sA} + 1] = ${L.t1}; ${L.R}[${sA}] = ${L.t1}[${L.t2}]`;
+        return `${L.t1} = ${v.env}[${getK(sB)}]; ${L.R}[${sA} + 1] = ${L.t1}; ${L.R}[${sA}] = ${L.t1}[${getK(sC)}]`;
+      case 'SETFIELDK':
+        if (ver === 1) return `${L.t1} = ${L.R}[${sA}]; ${L.t1}[${getK(sB)}] = ${getK(sC)}`;
+        if (ver === 2) return `${L.t1} = ${getK(sB)}; ${L.R}[${sA}][${L.t1}] = ${getK(sC)}`;
+        return `${L.R}[${sA}][${getK(sB)}] = ${getK(sC)}`;
       case 'ADD':
-        if (ver === 1) return `${L.t1} = ${L.R}[${L.B}]; ${L.R}[${L.A}] = ${L.t1} + ${L.R}[${L.C}]`;
-        if (ver === 2) return `${L.t1} = ${L.R}[${L.C}]; ${L.R}[${L.A}] = ${L.R}[${L.B}] + ${L.t1}`;
-        return `${L.R}[${L.A}] = ${L.R}[${L.B}] + ${L.R}[${L.C}]`;
+        if (ver === 1) return `${L.t1} = ${L.R}[${sB}]; ${L.R}[${sA}] = ${L.t1} + ${L.R}[${sC}]`;
+        if (ver === 2) return `${L.t1} = ${L.R}[${sC}]; ${L.R}[${sA}] = ${L.R}[${sB}] + ${L.t1}`;
+        return `${L.R}[${sA}] = ${L.R}[${sB}] + ${L.R}[${sC}]`;
       case 'SUB':
-        if (ver === 1) return `${L.t1} = ${L.R}[${L.B}]; ${L.R}[${L.A}] = ${L.t1} - ${L.R}[${L.C}]`;
-        if (ver === 2) return `${L.t1} = ${L.R}[${L.C}]; ${L.R}[${L.A}] = ${L.R}[${L.B}] - ${L.t1}`;
-        return `${L.R}[${L.A}] = ${L.R}[${L.B}] - ${L.R}[${L.C}]`;
+        if (ver === 1) return `${L.t1} = ${L.R}[${sB}]; ${L.R}[${sA}] = ${L.t1} - ${L.R}[${sC}]`;
+        if (ver === 2) return `${L.t1} = ${L.R}[${sC}]; ${L.R}[${sA}] = ${L.R}[${sB}] - ${L.t1}`;
+        return `${L.R}[${sA}] = ${L.R}[${sB}] - ${L.R}[${sC}]`;
       case 'MUL':
-        if (ver === 1) return `${L.t1} = ${L.R}[${L.B}]; ${L.R}[${L.A}] = ${L.t1} * ${L.R}[${L.C}]`;
-        if (ver === 2) return `${L.t1} = ${L.R}[${L.C}]; ${L.R}[${L.A}] = ${L.R}[${L.B}] * ${L.t1}`;
-        return `${L.R}[${L.A}] = ${L.R}[${L.B}] * ${L.R}[${L.C}]`;
+        if (ver === 1) return `${L.t1} = ${L.R}[${sB}]; ${L.R}[${sA}] = ${L.t1} * ${L.R}[${sC}]`;
+        if (ver === 2) return `${L.t1} = ${L.R}[${sC}]; ${L.R}[${sA}] = ${L.R}[${sB}] * ${L.t1}`;
+        return `${L.R}[${sA}] = ${L.R}[${sB}] * ${L.R}[${sC}]`;
       case 'DIV':
-        if (ver === 1) return `${L.t1} = ${L.R}[${L.B}]; ${L.R}[${L.A}] = ${L.t1} / ${L.R}[${L.C}]`;
-        if (ver === 2) return `${L.t1} = ${L.R}[${L.C}]; ${L.R}[${L.A}] = ${L.R}[${L.B}] / ${L.t1}`;
-        return `${L.R}[${L.A}] = ${L.R}[${L.B}] / ${L.R}[${L.C}]`;
+        if (ver === 1) return `${L.t1} = ${L.R}[${sB}]; ${L.R}[${sA}] = ${L.t1} / ${L.R}[${sC}]`;
+        if (ver === 2) return `${L.t1} = ${L.R}[${sC}]; ${L.R}[${sA}] = ${L.R}[${sB}] / ${L.t1}`;
+        return `${L.R}[${sA}] = ${L.R}[${sB}] / ${L.R}[${sC}]`;
       case 'IDIV':
-        return `${L.R}[${L.A}] = ${v.mfloor}(${L.R}[${L.B}] / ${L.R}[${L.C}])`;
+        return `${L.R}[${sA}] = ${v.mfloor}(${L.R}[${sB}] / ${L.R}[${sC}])`;
       case 'MOD':
-        if (ver === 1) return `${L.t1} = ${L.R}[${L.B}]; ${L.R}[${L.A}] = ${L.t1} % ${L.R}[${L.C}]`;
-        if (ver === 2) return `${L.t1} = ${L.R}[${L.C}]; ${L.R}[${L.A}] = ${L.R}[${L.B}] % ${L.t1}`;
-        return `${L.R}[${L.A}] = ${L.R}[${L.B}] % ${L.R}[${L.C}]`;
+        if (ver === 1) return `${L.t1} = ${L.R}[${sB}]; ${L.R}[${sA}] = ${L.t1} % ${L.R}[${sC}]`;
+        if (ver === 2) return `${L.t1} = ${L.R}[${sC}]; ${L.R}[${sA}] = ${L.R}[${sB}] % ${L.t1}`;
+        return `${L.R}[${sA}] = ${L.R}[${sB}] % ${L.R}[${sC}]`;
       case 'POW':
-        return `${L.R}[${L.A}] = ${L.R}[${L.B}] ^ ${L.R}[${L.C}]`;
+        return `${L.R}[${sA}] = ${L.R}[${sB}] ^ ${L.R}[${sC}]`;
       case 'CONCAT':
-        if (ver === 1) return `${L.t1} = ${L.R}[${L.B}]; ${L.R}[${L.A}] = ${L.t1} .. ${L.R}[${L.C}]`;
-        if (ver === 2) return `${L.t1} = ${L.R}[${L.C}]; ${L.R}[${L.A}] = ${L.R}[${L.B}] .. ${L.t1}`;
-        return `${L.R}[${L.A}] = ${L.R}[${L.B}] .. ${L.R}[${L.C}]`;
+        if (ver === 1) return `${L.t1} = ${L.R}[${sB}]; ${L.R}[${sA}] = ${L.t1} .. ${L.R}[${sC}]`;
+        if (ver === 2) return `${L.t1} = ${L.R}[${sC}]; ${L.R}[${sA}] = ${L.R}[${sB}] .. ${L.t1}`;
+        return `${L.R}[${sA}] = ${L.R}[${sB}] .. ${L.R}[${sC}]`;
       case 'ADDK':
-        if (ver === 1) return `${L.t1} = ${L.K}[${L.C}]; ${L.R}[${L.A}] = ${L.R}[${L.B}] + ${L.t1}`;
-        if (ver === 2) return `${L.t1} = ${L.R}[${L.B}]; ${L.R}[${L.A}] = ${L.t1} + ${L.K}[${L.C}]`;
-        return `${L.R}[${L.A}] = ${L.R}[${L.B}] + ${L.K}[${L.C}]`;
+        if (ver === 1) return `${L.t1} = ${L.K}[${sC}]; ${L.R}[${sA}] = ${L.R}[${sB}] + ${L.t1}`;
+        if (ver === 2) return `${L.t1} = ${L.R}[${sB}]; ${L.R}[${sA}] = ${L.t1} + ${L.K}[${sC}]`;
+        return `${L.R}[${sA}] = ${L.R}[${sB}] + ${L.K}[${sC}]`;
       case 'SUBK':
-        if (ver === 1) return `${L.t1} = ${L.K}[${L.C}]; ${L.R}[${L.A}] = ${L.R}[${L.B}] - ${L.t1}`;
-        if (ver === 2) return `${L.t1} = ${L.R}[${L.B}]; ${L.R}[${L.A}] = ${L.t1} - ${L.K}[${L.C}]`;
-        return `${L.R}[${L.A}] = ${L.R}[${L.B}] - ${L.K}[${L.C}]`;
+        if (ver === 1) return `${L.t1} = ${L.K}[${sC}]; ${L.R}[${sA}] = ${L.R}[${sB}] - ${L.t1}`;
+        if (ver === 2) return `${L.t1} = ${L.R}[${sB}]; ${L.R}[${sA}] = ${L.t1} - ${L.K}[${sC}]`;
+        return `${L.R}[${sA}] = ${L.R}[${sB}] - ${L.K}[${sC}]`;
       case 'RSUBK':
-        return `${L.R}[${L.A}] = ${L.K}[${L.B}] - ${L.R}[${L.C}]`;
+        return `${L.R}[${sA}] = ${L.K}[${sB}] - ${L.R}[${sC}]`;
       case 'MULK':
-        if (ver === 1) return `${L.t1} = ${L.K}[${L.C}]; ${L.R}[${L.A}] = ${L.R}[${L.B}] * ${L.t1}`;
-        if (ver === 2) return `${L.t1} = ${L.R}[${L.B}]; ${L.R}[${L.A}] = ${L.t1} * ${L.K}[${L.C}]`;
-        return `${L.R}[${L.A}] = ${L.R}[${L.B}] * ${L.K}[${L.C}]`;
+        if (ver === 1) return `${L.t1} = ${L.K}[${sC}]; ${L.R}[${sA}] = ${L.R}[${sB}] * ${L.t1}`;
+        if (ver === 2) return `${L.t1} = ${L.R}[${sB}]; ${L.R}[${sA}] = ${L.t1} * ${L.K}[${sC}]`;
+        return `${L.R}[${sA}] = ${L.R}[${sB}] * ${L.K}[${sC}]`;
       case 'DIVK':
-        return `${L.R}[${L.A}] = ${L.R}[${L.B}] / ${L.K}[${L.C}]`;
+        return `${L.R}[${sA}] = ${L.R}[${sB}] / ${L.K}[${sC}]`;
       case 'RDIVK':
-        return `${L.R}[${L.A}] = ${L.K}[${L.B}] / ${L.R}[${L.C}]`;
+        return `${L.R}[${sA}] = ${L.K}[${sB}] / ${L.R}[${sC}]`;
       case 'MODK':
-        return `${L.R}[${L.A}] = ${L.R}[${L.B}] % ${L.K}[${L.C}]`;
+        return `${L.R}[${sA}] = ${L.R}[${sB}] % ${L.K}[${sC}]`;
       case 'UNM':
-        return `${L.R}[${L.A}] = -${L.R}[${L.B}]`;
+        return `${L.R}[${sA}] = -${L.R}[${sB}]`;
       case 'NOT':
-        return `${L.R}[${L.A}] = not ${L.R}[${L.B}]`;
+        return `${L.R}[${sA}] = not ${L.R}[${sB}]`;
       case 'LEN':
-        return `${L.R}[${L.A}] = #${L.R}[${L.B}]`;
+        return `${L.R}[${sA}] = #${L.R}[${sB}]`;
       case 'TOSTR':
-        return `${L.R}[${L.A}] = ${v.tostr}(${L.R}[${L.B}])`;
+        return `${L.R}[${sA}] = ${v.tostr}(${L.R}[${sB}])`;
       case 'EQ':
-        if (ver === 1) return `${L.t1} = ${L.R}[${L.B}]; ${L.R}[${L.A}] = (${L.t1} == ${L.R}[${L.C}])`;
-        if (ver === 2) return `${L.R}[${L.A}] = (${L.R}[${L.C}] == ${L.R}[${L.B}])`;
-        return `${L.R}[${L.A}] = (${L.R}[${L.B}] == ${L.R}[${L.C}])`;
+        if (ver === 1) return `${L.t1} = ${L.R}[${sB}]; ${L.R}[${sA}] = (${L.t1} == ${L.R}[${sC}])`;
+        if (ver === 2) return `${L.R}[${sA}] = (${L.R}[${sC}] == ${L.R}[${sB}])`;
+        return `${L.R}[${sA}] = (${L.R}[${sB}] == ${L.R}[${sC}])`;
       case 'NEQ':
-        if (ver === 1) return `${L.t1} = ${L.R}[${L.B}]; ${L.R}[${L.A}] = (${L.t1} ~= ${L.R}[${L.C}])`;
-        if (ver === 2) return `${L.R}[${L.A}] = (${L.R}[${L.C}] ~= ${L.R}[${L.B}])`;
-        return `${L.R}[${L.A}] = (${L.R}[${L.B}] ~= ${L.R}[${L.C}])`;
+        if (ver === 1) return `${L.t1} = ${L.R}[${sB}]; ${L.R}[${sA}] = (${L.t1} ~= ${L.R}[${sC}])`;
+        if (ver === 2) return `${L.R}[${sA}] = (${L.R}[${sC}] ~= ${L.R}[${sB}])`;
+        return `${L.R}[${sA}] = (${L.R}[${sB}] ~= ${L.R}[${sC}])`;
       case 'LT':
-        if (ver === 1) return `${L.t1} = ${L.R}[${L.B}]; ${L.R}[${L.A}] = (${L.t1} < ${L.R}[${L.C}])`;
-        if (ver === 2) return `${L.R}[${L.A}] = (${L.R}[${L.C}] > ${L.R}[${L.B}])`;
-        return `${L.R}[${L.A}] = (${L.R}[${L.B}] < ${L.R}[${L.C}])`;
+        if (ver === 1) return `${L.t1} = ${L.R}[${sB}]; ${L.R}[${sA}] = (${L.t1} < ${L.R}[${sC}])`;
+        if (ver === 2) return `${L.R}[${sA}] = (${L.R}[${sC}] > ${L.R}[${sB}])`;
+        return `${L.R}[${sA}] = (${L.R}[${sB}] < ${L.R}[${sC}])`;
       case 'LE':
-        if (ver === 1) return `${L.t1} = ${L.R}[${L.B}]; ${L.R}[${L.A}] = (${L.t1} <= ${L.R}[${L.C}])`;
-        if (ver === 2) return `${L.R}[${L.A}] = (${L.R}[${L.C}] >= ${L.R}[${L.B}])`;
-        return `${L.R}[${L.A}] = (${L.R}[${L.B}] <= ${L.R}[${L.C}])`;
+        if (ver === 1) return `${L.t1} = ${L.R}[${sB}]; ${L.R}[${sA}] = (${L.t1} <= ${L.R}[${sC}])`;
+        if (ver === 2) return `${L.R}[${sA}] = (${L.R}[${sC}] >= ${L.R}[${sB}])`;
+        return `${L.R}[${sA}] = (${L.R}[${sB}] <= ${L.R}[${sC}])`;
       case 'JMP':
-        if (ver === 1) return `${L.t1} = ${L.B}; ${L.pc} = ${L.t1}`;
-        if (ver === 2) return `${L.pc} = ${L.B} + 0`;
-        return `${L.pc} = ${L.B}`;
+        if (ver === 1) return `${L.t1} = ${sB}; ${L.pc} = ${L.t1}`;
+        if (ver === 2) return `${L.pc} = ${sB} + 0`;
+        return `${L.pc} = ${sB}`;
       case 'JMPF':
-        if (ver === 1) return `if ${L.R}[${L.A}] then else ${L.pc} = ${L.B} end`;
-        if (ver === 2) return `${L.t1} = ${L.R}[${L.A}]; if ${L.t1} == nil or ${L.t1} == false then ${L.pc} = ${L.B} end`;
-        return `if not ${L.R}[${L.A}] then ${L.pc} = ${L.B} end`;
+        if (ver === 1) return `if ${L.R}[${sA}] then else ${L.pc} = ${sB} end`;
+        if (ver === 2) return `${L.t1} = ${L.R}[${sA}]; if ${L.t1} == nil or ${L.t1} == false then ${L.pc} = ${sB} end`;
+        return `if not ${L.R}[${sA}] then ${L.pc} = ${sB} end`;
       case 'JMPT':
-        if (ver === 1) return `if not ${L.R}[${L.A}] then else ${L.pc} = ${L.B} end`;
-        if (ver === 2) return `${L.t1} = ${L.R}[${L.A}]; if ${L.t1} ~= nil and ${L.t1} ~= false then ${L.pc} = ${L.B} end`;
-        return `if ${L.R}[${L.A}] then ${L.pc} = ${L.B} end`;
+        if (ver === 1) return `if not ${L.R}[${sA}] then else ${L.pc} = ${sB} end`;
+        if (ver === 2) return `${L.t1} = ${L.R}[${sA}]; if ${L.t1} ~= nil and ${L.t1} ~= false then ${L.pc} = ${sB} end`;
+        return `if ${L.R}[${sA}] then ${L.pc} = ${sB} end`;
       case 'LTJMPF':
-        return `if not (${L.R}[${L.A}] < ${L.R}[${L.C}]) then ${L.pc} = ${L.B} end`;
+        return `if not (${L.R}[${sA}] < ${L.R}[${sC}]) then ${L.pc} = ${sB} end`;
       case 'LEJMPF':
-        return `if not (${L.R}[${L.A}] <= ${L.R}[${L.C}]) then ${L.pc} = ${L.B} end`;
+        return `if not (${L.R}[${sA}] <= ${L.R}[${sC}]) then ${L.pc} = ${sB} end`;
       case 'EQJMPF':
-        return `if ${L.R}[${L.A}] ~= ${L.R}[${L.C}] then ${L.pc} = ${L.B} end`;
+        return `if ${L.R}[${sA}] ~= ${L.R}[${sC}] then ${L.pc} = ${sB} end`;
       case 'NEQJMPF':
-        return `if ${L.R}[${L.A}] == ${L.R}[${L.C}] then ${L.pc} = ${L.B} end`;
+        return `if ${L.R}[${sA}] == ${L.R}[${sC}] then ${L.pc} = ${sB} end`;
       case 'LTKJMPF':
-        return `if not (${L.R}[${L.A}] < ${L.K}[${L.C}]) then ${L.pc} = ${L.B} end`;
+        return `if not (${L.R}[${sA}] < ${L.K}[${sC}]) then ${L.pc} = ${sB} end`;
       case 'LEKJMPF':
-        return `if not (${L.R}[${L.A}] <= ${L.K}[${L.C}]) then ${L.pc} = ${L.B} end`;
+        return `if not (${L.R}[${sA}] <= ${L.K}[${sC}]) then ${L.pc} = ${sB} end`;
       case 'GTKJMPF':
-        return `if not (${L.R}[${L.A}] > ${L.K}[${L.C}]) then ${L.pc} = ${L.B} end`;
+        return `if not (${L.R}[${sA}] > ${L.K}[${sC}]) then ${L.pc} = ${sB} end`;
       case 'GEKJMPF':
-        return `if not (${L.R}[${L.A}] >= ${L.K}[${L.C}]) then ${L.pc} = ${L.B} end`;
+        return `if not (${L.R}[${sA}] >= ${L.K}[${sC}]) then ${L.pc} = ${sB} end`;
+      case 'EQKJMPF':
+        if (ver === 1) return `if ${L.R}[${sA}] == ${getK(sC)} then else ${L.pc} = ${sB} end`;
+        if (ver === 2) return `${L.t1} = ${getK(sC)}; if ${L.R}[${sA}] ~= ${L.t1} then ${L.pc} = ${sB} end`;
+        return `if ${L.R}[${sA}] ~= ${getK(sC)} then ${L.pc} = ${sB} end`;
+      case 'NEQKJMPF':
+        if (ver === 1) return `if ${L.R}[${sA}] ~= ${getK(sC)} then else ${L.pc} = ${sB} end`;
+        if (ver === 2) return `${L.t1} = ${getK(sC)}; if ${L.R}[${sA}] == ${L.t1} then ${L.pc} = ${sB} end`;
+        return `if ${L.R}[${sA}] == ${getK(sC)} then ${L.pc} = ${sB} end`;
       case 'CALL1':
-        if (ver === 1) return `${L.t1} = ${L.R}[${L.B}]; ${L.R}[${L.A}] = ${L.t1}(${L.R}[${L.C}])`;
-        if (ver === 2) return `${L.t1} = ${L.R}[${L.C}]; ${L.R}[${L.A}] = ${L.R}[${L.B}](${L.t1})`;
-        return `${L.R}[${L.A}] = ${L.R}[${L.B}](${L.R}[${L.C}])`;
+        if (ver === 1) return `${L.t1} = ${L.R}[${sB}]; ${L.R}[${sA}] = ${L.t1}(${L.R}[${sC}])`;
+        if (ver === 2) return `${L.t1} = ${L.R}[${sC}]; ${L.R}[${sA}] = ${L.R}[${sB}](${L.t1})`;
+        return `${L.R}[${sA}] = ${L.R}[${sB}](${L.R}[${sC}])`;
       case 'CALLUV1':
-        if (ver === 1) return `${L.t1} = ${L.upvals}[${L.B}]; ${L.R}[${L.A}] = ${L.t1}(${L.R}[${L.C}])`;
-        if (ver === 2) return `${L.t1} = ${L.R}[${L.C}]; ${L.R}[${L.A}] = ${L.upvals}[${L.B}](${L.t1})`;
-        return `${L.R}[${L.A}] = ${L.upvals}[${L.B}](${L.R}[${L.C}])`;
+        if (ver === 1) return `${L.t1} = ${L.upvals}[${sB}]; ${L.R}[${sA}] = ${L.t1}(${L.R}[${sC}])`;
+        if (ver === 2) return `${L.t1} = ${L.R}[${sC}]; ${L.R}[${sA}] = ${L.upvals}[${sB}](${L.t1})`;
+        return `${L.R}[${sA}] = ${L.upvals}[${sB}](${L.R}[${sC}])`;
       case 'CALLUV1B':
-        return `${L.R}[${L.A}] = ${L.upvals}[${L.B}][1](${L.R}[${L.C}])`;
+        return `${L.R}[${sA}] = ${L.upvals}[${sB}][1](${L.R}[${sC}])`;
+      case 'CALLG1':
+        if (ver === 1) return `${L.t1} = ${v.env}[${getK(sB)}]; ${L.R}[${sA}] = ${L.t1}(${L.R}[${sC}])`;
+        if (ver === 2) return `${L.t1} = ${L.R}[${sC}]; ${L.R}[${sA}] = ${v.env}[${getK(sB)}](${L.t1})`;
+        return `${L.R}[${sA}] = ${v.env}[${getK(sB)}](${L.R}[${sC}])`;
       case 'CALL':
         if (ver === 1) {
-          return `${L.t2} = (${L.B} == -1) and (${L.top} - ${L.A}) or ${L.B}; ${L.t4} = ${L.R}[${L.A}]; if ${L.C} == 0 then if ${L.t2} > 0 then ${L.t4}(${v.tunpack}(${L.R}, ${L.A} + 1, ${L.A} + ${L.t2})) else ${L.t4}() end elseif ${L.C} == 1 then if ${L.t2} > 0 then ${L.R}[${L.A}] = ${L.t4}(${v.tunpack}(${L.R}, ${L.A} + 1, ${L.A} + ${L.t2})) else ${L.R}[${L.A}] = ${L.t4}() end else if ${L.t2} > 0 then ${L.t1} = ${v.tpack}(${L.t4}(${v.tunpack}(${L.R}, ${L.A} + 1, ${L.A} + ${L.t2}))) else ${L.t1} = ${v.tpack}(${L.t4}()) end; if ${L.C} == -1 then ${L.t3} = ${L.t1}.n; for ${L.i} = 1, ${L.t3} do ${L.R}[${L.A} + ${L.i} - 1] = ${L.t1}[${L.i}] end; ${L.top} = ${L.A} + ${L.t3} - 1 else for ${L.i} = 1, ${L.C} do ${L.R}[${L.A} + ${L.i} - 1] = ${L.t1}[${L.i}] end end end`;
+          return `${L.t2} = (${sB} == -1) and (${L.top} - ${sA}) or ${sB}; ${L.t4} = ${L.R}[${sA}]; if ${sC} == 0 then if ${L.t2} > 0 then ${L.t4}(${v.tunpack}(${L.R}, ${sA} + 1, ${sA} + ${L.t2})) else ${L.t4}() end elseif ${sC} == 1 then if ${L.t2} > 0 then ${L.R}[${sA}] = ${L.t4}(${v.tunpack}(${L.R}, ${sA} + 1, ${sA} + ${L.t2})) else ${L.R}[${sA}] = ${L.t4}() end else if ${L.t2} > 0 then ${L.t1} = ${v.tpack}(${L.t4}(${v.tunpack}(${L.R}, ${sA} + 1, ${sA} + ${L.t2}))) else ${L.t1} = ${v.tpack}(${L.t4}()) end; if ${sC} == -1 then ${L.t3} = ${L.t1}.n; for ${L.i} = 1, ${L.t3} do ${L.R}[${sA} + ${L.i} - 1] = ${L.t1}[${L.i}] end; ${L.top} = ${sA} + ${L.t3} - 1 else for ${L.i} = 1, ${sC} do ${L.R}[${sA} + ${L.i} - 1] = ${L.t1}[${L.i}] end end end`;
         }
-        return `${L.t2} = (${L.B} == -1) and (${L.top} - ${L.A}) or ${L.B}; if ${L.C} == 0 then if ${L.t2} > 0 then ${L.R}[${L.A}](${v.tunpack}(${L.R}, ${L.A} + 1, ${L.A} + ${L.t2})) else ${L.R}[${L.A}]() end elseif ${L.C} == 1 then if ${L.t2} > 0 then ${L.R}[${L.A}] = ${L.R}[${L.A}](${v.tunpack}(${L.R}, ${L.A} + 1, ${L.A} + ${L.t2})) else ${L.R}[${L.A}] = ${L.R}[${L.A}]() end else if ${L.t2} > 0 then ${L.t1} = ${v.tpack}(${L.R}[${L.A}](${v.tunpack}(${L.R}, ${L.A} + 1, ${L.A} + ${L.t2}))) else ${L.t1} = ${v.tpack}(${L.R}[${L.A}]()) end; if ${L.C} == -1 then ${L.t3} = ${L.t1}.n; for ${L.i} = 1, ${L.t3} do ${L.R}[${L.A} + ${L.i} - 1] = ${L.t1}[${L.i}] end; ${L.top} = ${L.A} + ${L.t3} - 1 else for ${L.i} = 1, ${L.C} do ${L.R}[${L.A} + ${L.i} - 1] = ${L.t1}[${L.i}] end end end`;
+        return `${L.t2} = (${sB} == -1) and (${L.top} - ${sA}) or ${sB}; if ${sC} == 0 then if ${L.t2} > 0 then ${L.R}[${sA}](${v.tunpack}(${L.R}, ${sA} + 1, ${sA} + ${L.t2})) else ${L.R}[${sA}]() end elseif ${sC} == 1 then if ${L.t2} > 0 then ${L.R}[${sA}] = ${L.R}[${sA}](${v.tunpack}(${L.R}, ${sA} + 1, ${sA} + ${L.t2})) else ${L.R}[${sA}] = ${L.R}[${sA}]() end else if ${L.t2} > 0 then ${L.t1} = ${v.tpack}(${L.R}[${sA}](${v.tunpack}(${L.R}, ${sA} + 1, ${sA} + ${L.t2}))) else ${L.t1} = ${v.tpack}(${L.R}[${sA}]()) end; if ${sC} == -1 then ${L.t3} = ${L.t1}.n; for ${L.i} = 1, ${L.t3} do ${L.R}[${sA} + ${L.i} - 1] = ${L.t1}[${L.i}] end; ${L.top} = ${sA} + ${L.t3} - 1 else for ${L.i} = 1, ${sC} do ${L.R}[${sA} + ${L.i} - 1] = ${L.t1}[${L.i}] end end end`;
       case 'RETURN':
         if (ver === 1) {
-          return `if ${L.B} == 0 then ${recycleFrameLua}; return elseif ${L.B} == -1 then if ${L.top} >= ${L.A} then return ${v.tunpack}(${L.R}, ${L.A}, ${L.top}) else ${recycleFrameLua}; return end elseif ${L.B} == 1 then ${L.t1} = ${L.R}[${L.A}]; ${recycleFrameLua}; return ${L.t1} else return ${v.tunpack}(${L.R}, ${L.A}, ${L.A} + ${L.B} - 1) end`;
+          return `if ${sB} == 0 then return elseif ${sB} == -1 then if ${L.top} >= ${sA} then return ${v.tunpack}(${L.R}, ${sA}, ${L.top}) else return end elseif ${sB} == 1 then return ${L.R}[${sA}] else return ${v.tunpack}(${L.R}, ${sA}, ${sA} + ${sB} - 1) end`;
         }
-        return `if ${L.B} == 0 then ${recycleFrameLua}; return elseif ${L.B} == 1 then ${L.t1} = ${L.R}[${L.A}]; ${recycleFrameLua}; return ${L.t1} elseif ${L.B} == -1 then if ${L.top} >= ${L.A} then return ${v.tunpack}(${L.R}, ${L.A}, ${L.top}) else ${recycleFrameLua}; return end else return ${v.tunpack}(${L.R}, ${L.A}, ${L.A} + ${L.B} - 1) end`;
+        return `if ${sB} == 0 then return elseif ${sB} == 1 then return ${L.R}[${sA}] elseif ${sB} == -1 then if ${L.top} >= ${sA} then return ${v.tunpack}(${L.R}, ${sA}, ${L.top}) else return end else return ${v.tunpack}(${L.R}, ${sA}, ${sA} + ${sB} - 1) end`;
       case 'CLOSURE':
-        return `${L.t1} = ${L.protos}[${L.B}]; ${L.t2} = ${L.t1}[${obfNum(S.uv)}]; ${L.t3} = ${v.tcreate}(#${L.t2}); for ${L.i} = 1, #${L.t2} do ${L.t4} = ${L.t2}[${L.i}]; if ${L.t4}[1] == 1 then ${L.t3}[${L.i}] = ${L.R}[${L.t4}[2]] else ${L.t3}[${L.i}] = ${L.upvals}[${L.t4}[2]] end end; ${L.R}[${L.A}] = ${v.wrapProto}(${L.t1}, ${L.t3})`;
+        return `${L.t1} = ${L.protos}[${sB}]; ${L.t2} = ${L.t1}[${obfNum(S.uv)}]; ${L.t3} = ${v.tcreate}(#${L.t2}); for ${L.i} = 1, #${L.t2} do ${L.t4} = ${L.t2}[${L.i}]; if ${L.t4}[1] == 1 then ${L.t3}[${L.i}] = ${L.R}[${L.t4}[2]] else ${L.t3}[${L.i}] = ${L.upvals}[${L.t4}[2]] end end; ${L.R}[${sA}] = ${v.wrapProto}(${L.t1}, ${L.t3})`;
       case 'VARARG':
-        return `if ${L.B} == -1 then for ${L.i} = 1, ${L.varargCount} do ${L.R}[${L.A} + ${L.i} - 1] = ${L.varargs}[${L.i}] end; ${L.top} = ${L.A} + ${L.varargCount} - 1 else for ${L.i} = 1, ${L.B} do ${L.R}[${L.A} + ${L.i} - 1] = ${L.varargs}[${L.i}] end end`;
+        return `if ${sB} == -1 then for ${L.i} = 1, ${L.varargCount} do ${L.R}[${sA} + ${L.i} - 1] = ${L.varargs}[${L.i}] end; ${L.top} = ${sA} + ${L.varargCount} - 1 else for ${L.i} = 1, ${sB} do ${L.R}[${sA} + ${L.i} - 1] = ${L.varargs}[${L.i}] end end`;
       case 'FORPREP':
-        return `${L.R}[${L.A} + 1] = ${v.tonum}(${L.R}[${L.A} + 1]); ${L.R}[${L.A} + 2] = ${v.tonum}(${L.R}[${L.A} + 2]); ${L.R}[${L.A}] = ${v.tonum}(${L.R}[${L.A}]) - ${L.R}[${L.A} + 2]; ${L.pc} = ${L.B}`;
+        return `${L.R}[${sA} + 1] = ${v.tonum}(${L.R}[${sA} + 1]); ${L.R}[${sA} + 2] = ${v.tonum}(${L.R}[${sA} + 2]); ${L.R}[${sA}] = ${v.tonum}(${L.R}[${sA}]) - ${L.R}[${sA} + 2]; ${L.pc} = ${sB}`;
       case 'FORLOOP':
-        return `${L.t1} = ${L.R}[${L.A} + 2]; ${L.t2} = ${L.R}[${L.A}] + ${L.t1}; ${L.R}[${L.A}] = ${L.t2}; if (${L.t1} >= 0 and ${L.t2} <= ${L.R}[${L.A} + 1]) or (${L.t1} < 0 and ${L.t2} >= ${L.R}[${L.A} + 1]) then ${L.R}[${L.A} + 3] = ${L.t2}; ${L.pc} = ${L.B} end`;
+        return `${L.t1} = ${L.R}[${sA} + 2]; ${L.t2} = ${L.R}[${sA}] + ${L.t1}; ${L.R}[${sA}] = ${L.t2}; if (${L.t1} >= 0 and ${L.t2} <= ${L.R}[${sA} + 1]) or (${L.t1} < 0 and ${L.t2} >= ${L.R}[${sA} + 1]) then ${L.R}[${sA} + 3] = ${L.t2}; ${L.pc} = ${sB} end`;
       case 'FORGPREP':
-        return `if ${v.type}(${L.R}[${L.A}]) == "table" then ${L.t1} = ${v.getmt}(${L.R}[${L.A}]); if ${v.type}(${L.t1}) == "table" and ${L.t1}.__iter then ${L.R}[${L.A}], ${L.R}[${L.A} + 1], ${L.R}[${L.A} + 2] = ${L.t1}.__iter(${L.R}[${L.A}]) elseif not (${v.type}(${L.t1}) == "table" and ${L.t1}.__call) then ${L.R}[${L.A} + 1] = ${L.R}[${L.A}]; ${L.R}[${L.A}] = ${v.next}; ${L.R}[${L.A} + 2] = nil end end; ${L.pc} = ${L.B}`;
+        return `if ${v.type}(${L.R}[${sA}]) == "table" then ${L.t1} = ${v.getmt}(${L.R}[${sA}]); if ${v.type}(${L.t1}) == "table" and ${L.t1}.__iter then ${L.R}[${sA}], ${L.R}[${sA} + 1], ${L.R}[${sA} + 2] = ${L.t1}.__iter(${L.R}[${sA}]) elseif not (${v.type}(${L.t1}) == "table" and ${L.t1}.__call) then ${L.R}[${sA} + 1] = ${L.R}[${sA}]; ${L.R}[${sA}] = ${v.next}; ${L.R}[${sA} + 2] = nil end end; ${L.pc} = ${sB}`;
       case 'FORGLOOP':
-        return `${L.t1} = ${v.tpack}(${L.R}[${L.A}](${L.R}[${L.A} + 1], ${L.R}[${L.A} + 2])); if ${L.t1}[1] ~= nil then ${L.R}[${L.A} + 2] = ${L.t1}[1]; for ${L.i} = 1, ${L.C} do ${L.R}[${L.A} + 2 + ${L.i}] = ${L.t1}[${L.i}] end; ${L.pc} = ${L.B} end`;
+        return `${L.t1} = ${v.tpack}(${L.R}[${sA}](${L.R}[${sA} + 1], ${L.R}[${sA} + 2])); if ${L.t1}[1] ~= nil then ${L.R}[${sA} + 2] = ${L.t1}[1]; for ${L.i} = 1, ${sC} do ${L.R}[${sA} + 2 + ${L.i}] = ${L.t1}[${L.i}] end; ${L.pc} = ${sB} end`;
       default:
         throw new Error(`Unknown VM opcode handler: ${slot.name}`);
     }
   }
 
+  // Frequency-weighted binary dispatch tree honoring buildLayout.hotSplit
   const sortedSlots = [...buildLayout.allSlots].sort((a, b) => a.id - b.id);
 
   function buildSubtree(lo, hi) {
@@ -375,6 +414,7 @@ export function buildLuauVmWrapper(encryptedB64, buildLayout, options = {}) {
     dispatchTreeLua = buildSubtree(0, sortedSlots.length - 1);
   }
 
+  // Payload chunking + decoy injection
   const { chunksLua, orderLua } = splitAndShufflePayload(
     encryptedB64,
     profile.payloadTargetChunks,
@@ -391,8 +431,11 @@ export function buildLuauVmWrapper(encryptedB64, buildLayout, options = {}) {
     .join(',')}}`;
   const { tags } = buildLayout;
 
+  // Randomized CFF state IDs (10 real + decoyCffStates)
+  const decoyCffCount = profile.decoyCffStates ?? 2;
+  const totalStates = 10 + decoyCffCount;
   const uniqueStates = [];
-  while (uniqueStates.length < 10) {
+  while (uniqueStates.length < totalStates) {
     const candidate = crypto.randomInt(1000, 99999);
     if (!uniqueStates.includes(candidate)) uniqueStates.push(candidate);
   }
@@ -407,14 +450,16 @@ export function buildLuauVmWrapper(encryptedB64, buildLayout, options = {}) {
     ST_DESERIALIZE,
     ST_CLEANUP,
     ST_DONE,
+    ...DECOY_STATES
   ] = uniqueStates;
 
+  const charProbe = crypto.randomInt(65, 120);
   const hookCheckExpr =
     options.antiTamper !== false
-      ? `, ${v.bxor}(${v.bxor}(${obfNum(buildLayout.hookA)}, ${obfNum(buildLayout.hookB)}), ${obfNum(buildLayout.hookExp)})`
+      ? `, ${v.bxor}(${v.bxor}(${obfNum(buildLayout.hookA)}, ${obfNum(buildLayout.hookB)}), ${obfNum(buildLayout.hookExp)}), ${v.bxor}(${v.sbyte}(${v.schar}(${obfNum(charProbe)})), ${obfNum(charProbe)})`
       : '';
 
-  const cffCases = shuffleArray([
+  const realCffCases = [
     {
       id: ST_REASSEMBLE,
       body: [
@@ -495,6 +540,7 @@ export function buildLuauVmWrapper(encryptedB64, buildLayout, options = {}) {
         `for ${v.li} = 1, ${v.M}[${obfNum(M_RAWLEN)}] do ${v.lj} = ${v.lt1}[${v.li}]; ${v.lt4} = ${v.li} - 1; ${v.lt2} = (${v.lt2} + ${v.lj} * ((${v.lt4} % 17) + 1)) % 256; ${v.lt3} = (${v.lt3} + ${v.bxor}(${v.lj}, (${v.lt4} * 7) % 256)) % 256 end`,
         `${v.M}[${obfNum(M_DISPMASK)}] = ${v.bxor}(${obfNum(buildLayout.storedDispMask)}, ${v.lt2}${hookCheckExpr})`,
         `${v.M}[${obfNum(M_ARGKEY)}] = ${v.bxor}(${obfNum(buildLayout.storedArgKey)}, ${v.lt3})`,
+        `${v.M}[${obfNum(M_STRKEY)}] = ${v.bxor}(${obfNum(buildLayout.storedStrKey)}, (${v.lt2} + ${v.lt3}) % 256)`,
         `${v.M}[${obfNum(M_POS)}] = 1`,
         `${v.st} = ${obfNum(ST_DESERIALIZE)}`,
       ].join('; '),
@@ -513,14 +559,27 @@ export function buildLuauVmWrapper(encryptedB64, buildLayout, options = {}) {
         `${v.st} = ${obfNum(ST_DONE)}`,
       ].join('; '),
     },
-  ]);
+  ];
 
+  const decoyCffTemplates = [
+    (nextSt) => `${v.lt1} = ${v.M}[${obfNum(M_BYTES)}]; ${v.lt2} = ${obfNum(crypto.randomInt(17, 241))}; for ${v.li} = 1, 16 do ${v.lt2} = ${v.bxor}(${v.lt2}, ${v.li}) end; ${v.st} = ${obfNum(nextSt)}`,
+    (nextSt) => `${v.lt3} = ${v.tcreate}(16); for ${v.li} = 1, 16 do ${v.lt3}[${v.li}] = (${v.li} * ${obfNum(crypto.randomInt(3, 97))}) % 256 end; ${v.tclear}(${v.lt3}); ${v.st} = ${obfNum(nextSt)}`,
+    (nextSt) => `${v.lt4} = ${v.bxor}(${v.M}[${obfNum(M_DISPMASK)}] or 0, ${obfNum(crypto.randomInt(11, 250))}); ${v.M}[${obfNum(M_POS)}] = ${v.lt4} % 32 + 1; ${v.st} = ${obfNum(nextSt)}`,
+  ];
+
+  const decoyCffCases = DECOY_STATES.map((stId, idx) => ({
+    id: stId,
+    body: decoyCffTemplates[idx % decoyCffTemplates.length](ST_DONE),
+  }));
+
+  const cffCases = shuffleArray([...realCffCases, ...decoyCffCases]);
   const cffJoin = options.minify ? ' ' : '\n  ';
   const cffDispatchLua =
     cffCases
       .map((c, idx) => `${idx === 0 ? 'if' : 'elseif'} ${v.st} == ${obfNum(c.id)} then ${c.body}`)
-      .join(cffJoin) + (options.minify ? ' end' : '\n  end');
+      .join(cffJoin) + (options.minify ? ' else break end' : '\n  else break\n  end');
 
+  // Helper locals inside standalone functions (each strictly < 20 locals)
   const b64Str = id(), b64Map = id(), b64Len = id(), b64Out = id(), b64Idx = id(), b64I = id();
   const b64A = id(), b64B = id(), b64C = id(), b64D = id();
 
@@ -530,8 +589,11 @@ export function buildLuauVmWrapper(encryptedB64, buildLayout, options = {}) {
   const f1 = id(), f2 = id(), f3 = id(), f4 = id(), f5 = id(), f6 = id(), f7 = id(), f8 = id();
   const fSign = id(), fExpo = id(), fMant = id();
 
+  const dsK = id(), dsKS = id(), dsPK = id(), dsIdx = id();
+  const dsRaw = id(), dsN = id(), dsBuf = id(), dsBase = id(), dsJ = id(), dsRes = id();
+
   const rpOut = id(), rpPKey = id(), rpDispMask = id(), rpArgKey = id();
-  const rpK = id(), rpOp = id(), rpA = id(), rpB = id(), rpC = id();
+  const rpK = id(), rpKS = id(), rpOp = id(), rpA = id(), rpB = id(), rpC = id();
   const rpUp = id(), rpPr = id(), rpN = id(), rpI = id(), rpTag = id();
   const rpLen = id(), rpBuf = id(), rpJ = id(), rpROff = id();
 
@@ -539,7 +601,7 @@ export function buildLuauVmWrapper(encryptedB64, buildLayout, options = {}) {
     if (field === 'numParams') return `  ${rpOut}[${obfNum(S.numParams)}] = ${v.readVarUint}()`;
     if (field === 'isVararg') return `  ${rpOut}[${obfNum(S.isVararg)}] = ${v.readByte}()`;
     if (field === 'maxReg') return `  ${rpOut}[${obfNum(S.maxReg)}] = ${v.readVarUint}()`;
-    if (field === 'protoKey') return `  ${rpPKey} = ${v.bxor}(${v.readByte}(), ${rpDispMask})`;
+    if (field === 'protoKey') return `  ${rpPKey} = ${v.bxor}(${v.readByte}(), ${rpDispMask}); ${rpOut}[${obfNum(S.pKey)}] = ${rpPKey}`;
     throw new Error(`Unknown headerOrder field: ${field}`);
   });
 
@@ -549,6 +611,7 @@ export function buildLuauVmWrapper(encryptedB64, buildLayout, options = {}) {
       sectionLines.push(
         `  ${rpN} = ${v.readVarUint}()`,
         `  ${rpK} = ${v.tcreate}(${rpN})`,
+        `  ${rpKS} = {}`,
         `  for ${rpI} = 1, ${rpN} do`,
         `    ${rpTag} = ${v.readByte}()`,
         `    if ${rpTag} == ${obfNum(tags.nil)} then`,
@@ -562,13 +625,12 @@ export function buildLuauVmWrapper(encryptedB64, buildLayout, options = {}) {
         `    elseif ${rpTag} == ${obfNum(tags.str)} then`,
         `      ${rpLen} = ${v.readVarUint}()`,
         `      ${rpBuf} = ${v.tcreate}(${rpLen})`,
-        `      for ${rpJ} = 1, ${rpLen} do`,
-        `        ${rpBuf}[${rpJ}] = ${v.schar}(${v.bxor}(${v.readByte}(), (${obfNum(buildLayout.strKey)} + ${rpPKey} + ${rpI} * ${obfNum(buildLayout.strIdxStep)} + (${rpJ} - 1) * ${obfNum(buildLayout.strPosStep)}) % 256))`,
-        `      end`,
-        `      ${rpK}[${rpI}] = ${v.tconcat}(${rpBuf})`,
+        `      for ${rpJ} = 1, ${rpLen} do ${rpBuf}[${rpJ}] = ${v.readByte}() end`,
+        `      ${rpKS}[${rpI}] = ${rpBuf}`,
         `    end`,
         `  end`,
         `  ${rpOut}[${obfNum(S.K)}] = ${rpK}`,
+        `  ${rpOut}[${obfNum(S.KS)}] = ${rpKS}`,
       );
     } else if (section === 'code') {
       sectionLines.push(
@@ -615,7 +677,7 @@ export function buildLuauVmWrapper(encryptedB64, buildLayout, options = {}) {
     `local ${v.env} = (getfenv and getfenv()) or _G`,
     `local ${v.M} = ${v.tcreate}(${obfNum(12)})`,
     `local ${v.st}, ${v.li}, ${v.lj}, ${v.lt1}, ${v.lt2}, ${v.lt3}, ${v.lt4}, ${v.lt5}`,
-    `local ${v.decodeB64}, ${v.readByte}, ${v.readVarUint}, ${v.readVarInt}, ${v.readF64}, ${v.readProto}, ${v.wrapProto}`,
+    `local ${v.decodeB64}, ${v.readByte}, ${v.readVarUint}, ${v.readVarInt}, ${v.readF64}, ${v.decStr}, ${v.readProto}, ${v.wrapProto}`,
 
     `${v.decodeB64} = function(${b64Str}, ${b64Map})`,
     `  local ${b64Len} = #${b64Str}`,
@@ -677,21 +739,40 @@ export function buildLuauVmWrapper(encryptedB64, buildLayout, options = {}) {
     `  return ${fSign} * ${v.mldexp}(${fMant} + 4503599627370496, ${fExpo} - 1075)`,
     `end`,
 
+    `${v.decStr} = function(${dsK}, ${dsKS}, ${dsPK}, ${dsIdx})`,
+    `  local ${dsRaw} = ${dsKS}[${dsIdx}]`,
+    `  if ${dsRaw} then`,
+    `    local ${dsN} = #${dsRaw}`,
+    `    local ${dsBuf} = ${v.tcreate}(${dsN})`,
+    `    local ${dsBase} = ${v.M}[${obfNum(M_STRKEY)}] + ${dsPK} + ${dsIdx} * ${obfNum(buildLayout.strIdxStep)}`,
+    `    for ${dsJ} = 1, ${dsN} do`,
+    `      ${dsBuf}[${dsJ}] = ${v.schar}(${v.bxor}(${dsRaw}[${dsJ}], (${dsBase} + (${dsJ} - 1) * ${obfNum(buildLayout.strPosStep)}) % 256))`,
+    `    end`,
+    `    local ${dsRes} = ${v.tconcat}(${dsBuf})`,
+    `    ${dsK}[${dsIdx}] = ${dsRes}`,
+    `    ${dsKS}[${dsIdx}] = nil`,
+    `    ${v.tclear}(${dsRaw})`,
+    `    return ${dsRes}`,
+    `  end`,
+    `  return ${dsK}[${dsIdx}]`,
+    `end`,
+
     `${v.readProto} = function()`,
     `  local ${rpOut} = ${v.tcreate}(${obfNum(12)})`,
     `  local ${rpDispMask} = ${v.M}[${obfNum(M_DISPMASK)}]`,
     `  local ${rpArgKey} = ${v.M}[${obfNum(M_ARGKEY)}]`,
     `  local ${rpPKey} = 0`,
-    `  local ${rpK}, ${rpOp}, ${rpA}, ${rpB}, ${rpC}, ${rpUp}, ${rpPr}`,
+    `  local ${rpK}, ${rpKS}, ${rpOp}, ${rpA}, ${rpB}, ${rpC}, ${rpUp}, ${rpPr}`,
     `  local ${rpN}, ${rpI}, ${rpTag}, ${rpLen}, ${rpBuf}, ${rpJ}, ${rpROff}`,
     ...headerLines,
     ...sectionLines,
-    `  ${rpOut}[${obfNum(S.pool)}] = {}`,
     `  return ${rpOut}`,
     `end`,
 
     `${v.wrapProto} = function(${L.proto}, ${L.upvals})`,
     `  local ${L.K} = ${L.proto}[${obfNum(S.K)}]`,
+    `  local ${L.KS} = ${L.proto}[${obfNum(S.KS)}]`,
+    `  local ${L.pKey} = ${L.proto}[${obfNum(S.pKey)}]`,
     `  local ${L.cOp} = ${L.proto}[${obfNum(S.cOp)}]`,
     `  local ${L.cA} = ${L.proto}[${obfNum(S.cA)}]`,
     `  local ${L.cB} = ${L.proto}[${obfNum(S.cB)}]`,
@@ -700,14 +781,12 @@ export function buildLuauVmWrapper(encryptedB64, buildLayout, options = {}) {
     `  local ${L.numParams} = ${L.proto}[${obfNum(S.numParams)}]`,
     `  local ${L.isVararg} = ${L.proto}[${obfNum(S.isVararg)}]`,
     `  local ${L.maxReg} = ${L.proto}[${obfNum(S.maxReg)}]`,
-    `  local ${L.pool} = ${L.proto}[${obfNum(S.pool)}]`,
     `  return function(...)`,
-    `    local ${L.R}, ${L.args}, ${L.varargs}`,
+    `    local ${L.R} = ${v.tcreate}(${L.maxReg} + ${obfNum(4)})`,
+    `    local ${L.args}, ${L.varargs}`,
     `    local ${L.varargCount}, ${L.pc}, ${L.top} = 0, 1, 0`,
     `    local ${L.op}, ${L.A}, ${L.B}, ${L.C}`,
     `    local ${L.i}, ${L.t1}, ${L.t2}, ${L.t3}, ${L.t4}`,
-    `    ${L.t1} = #${L.pool}`,
-    `    if ${L.t1} > 0 then ${L.R} = ${L.pool}[${L.t1}]; ${L.pool}[${L.t1}] = nil else ${L.R} = ${v.tcreate}(${L.maxReg} + ${obfNum(4)}) end`,
     `    if ${L.numParams} > 0 or ${L.isVararg} ~= 0 then`,
     `      ${L.args} = ${v.tpack}(...)`,
     `      for ${L.i} = 1, ${L.numParams} do ${L.R}[${L.i}] = ${L.args}[${L.i}] end`,
@@ -720,7 +799,7 @@ export function buildLuauVmWrapper(encryptedB64, buildLayout, options = {}) {
     `    end`,
     `    while true do`,
     `      ${L.op} = ${L.cOp}[${L.pc}]`,
-    `      if ${L.op} == nil then ${recycleFrameLua}; return end`,
+    `      if ${L.op} == nil then return end`,
     `      ${L.A} = ${L.cA}[${L.pc}]`,
     `      ${L.B} = ${L.cB}[${L.pc}]`,
     `      ${L.C} = ${L.cC}[${L.pc}]`,
