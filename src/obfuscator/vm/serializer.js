@@ -93,7 +93,7 @@ function computeArxIntegrityHash(bytes, buildLayout) {
     return x >>> 0;
   }
 
-  // Stage 1: Rolling 32-bit ARX + FNV-1a pass over bytecode buffer
+  // Stage 1: Rolling 32-bit ARX + FNV-1a pass over full bytecode buffer (covers all lazy child blobs)
   let h = arxSeed >>> 0;
   for (let i = 0; i < bytes.length; i++) {
     const mixedByte = (bytes[i] + ((i * 13) & 0xff)) & 0xff;
@@ -127,7 +127,6 @@ function computeArxIntegrityHash(bytes, buildLayout) {
 }
 
 export function serializeAndEncryptBytecode(mainProto, buildLayout) {
-  const bytes = [];
   const { tags, vmBanks, colOff, colSign, profile } = buildLayout;
 
   // Per-build masks for UNPACK_INST & Encrypted Jump Table (JT)
@@ -142,7 +141,7 @@ export function serializeAndEncryptBytecode(mainProto, buildLayout) {
   buildLayout.jtMask = jtMask;
   buildLayout.jtStep = jtStep;
 
-  // Dedicated 256-byte String Vault S-Box (seed bound to ARX ^ protoMix after serialization)
+  // Dedicated 256-byte S-Box shared by String Vault & Lazy Child-Proto Blobs
   const strSboxSeed = crypto.randomInt(0x100000, 0x7fffffff);
   const strSbox = new Uint8Array(256);
   for (let i = 0; i < 256; i++) strSbox[i] = i;
@@ -155,42 +154,58 @@ export function serializeAndEncryptBytecode(mainProto, buildLayout) {
     strSbox[j] = tmp;
   }
 
-  // Per-build rolling accumulator bound to every deserialized prototype's metadata
+  // Rolling metadata accumulator folded on mainProto during boot deserialization
   const protoMixSeed = crypto.randomInt(0x100000, 0x1fffffff);
   const protoMixMul = 2 * crypto.randomInt(32768, 262140) + 1;
   buildLayout.protoMixSeed = protoMixSeed;
   buildLayout.protoMixMul = protoMixMul;
   let protoMix = protoMixSeed >>> 0;
 
-  function writeByte(b) {
-    bytes.push(b & 0xff);
-  }
-
-  // Exact 53-bit arithmetic LEB128 (matches Luau readVarUint without 32-bit overflow)
-  function writeVarUint(n) {
-    let val = Math.floor(n);
-    while (val >= 128) {
-      writeByte((val % 128) | 0x80);
-      val = Math.floor(val / 128);
+  function encryptChildBlob(childBytes, parentVk1, blobSalt) {
+    const out = new Array(childBytes.length);
+    let k = ((buildLayout.vKey ^ buildLayout.vKey2 ^ parentVk1 ^ blobSalt) & 0x1fffffff) >>> 0;
+    if (k === 0) k = 246813579;
+    let prev = (blobSalt ^ (parentVk1 & 0xff) ^ (buildLayout.vKey & 0xff)) & 0xff;
+    for (let j = 0; j < childBytes.length; j++) {
+      k = xorshift29(k);
+      const ks = ((k & 0xff) ^ ((k >>> 8) & 0xff) ^ prev) & 0xff;
+      const enc = strSbox[childBytes[j]] ^ ks;
+      out[j] = enc;
+      prev = enc;
     }
-    writeByte(val);
+    return out;
   }
 
-  function writeVarInt(n) {
-    const zigzag = n >= 0 ? n * 2 : (-n) * 2 - 1;
-    writeVarUint(zigzag);
-  }
-
-  function writeFloat64(num) {
-    const buf = Buffer.allocUnsafe(8);
-    buf.writeDoubleLE(num, 0);
-    for (let i = 0; i < 8; i++) writeByte(buf[i]);
-  }
-
-  function writeProto(proto) {
+  function serializeProtoToBytes(proto, isRoot) {
+    const out = [];
     const protoKey = proto.protoKey;
     const protoVk = (proto.postPrologueVk ?? 0) >>> 0;
     const jtList = proto.jt || [];
+
+    function writeByte(b) {
+      out.push(b & 0xff);
+    }
+
+    // Exact 53-bit arithmetic LEB128 (matches Luau readVarUint without 32-bit overflow)
+    function writeVarUint(n) {
+      let val = Math.floor(n);
+      while (val >= 128) {
+        writeByte((val % 128) | 0x80);
+        val = Math.floor(val / 128);
+      }
+      writeByte(val);
+    }
+
+    function writeVarInt(n) {
+      const zigzag = n >= 0 ? n * 2 : (-n) * 2 - 1;
+      writeVarUint(zigzag);
+    }
+
+    function writeFloat64(num) {
+      const buf = Buffer.allocUnsafe(8);
+      buf.writeDoubleLE(num, 0);
+      for (let i = 0; i < 8; i++) writeByte(buf[i]);
+    }
 
     for (const field of buildLayout.headerOrder) {
       if (field === 'numParams') writeVarUint(proto.numParams);
@@ -203,7 +218,6 @@ export function serializeAndEncryptBytecode(mainProto, buildLayout) {
     for (const section of buildLayout.sectionOrder) {
       if (section === 'consts') {
         const vaultBytes = [];
-        // Leading noise bytes so String Vault is never empty & offsets are obfuscated
         const leadNoise = crypto.randomInt(3, 9);
         for (let z = 0; z < leadNoise; z++) vaultBytes.push(crypto.randomInt(0, 256));
 
@@ -220,7 +234,6 @@ export function serializeAndEncryptBytecode(mainProto, buildLayout) {
           } else if (c.type === 'str') {
             writeByte(tags.str);
 
-            // Random inter-string noise padding inside String Vault
             const padBefore = crypto.randomInt(2, 7);
             for (let z = 0; z < padBefore; z++) vaultBytes.push(crypto.randomInt(0, 256));
 
@@ -229,7 +242,8 @@ export function serializeAndEncryptBytecode(mainProto, buildLayout) {
             const salt = crypto.randomInt(1000, 0xfffff);
 
             // 3-layer String Vault cipher: Dedicated S-Box + xorshift29(vk1, salt) + CBC
-            const baseSeed = (buildLayout.strKey + protoKey * 257 + ci * buildLayout.strIdxStep) % 536870912;
+            const baseSeed =
+              (buildLayout.strKey + protoKey * 257 + ci * buildLayout.strIdxStep) % 536870912;
             let k = ((baseSeed ^ protoVk ^ salt) & 0x1fffffff) >>> 0;
             if (k === 0) k = 135792468;
             let prev = (salt ^ protoKey ^ (protoVk & 0xff)) & 0xff;
@@ -251,7 +265,6 @@ export function serializeAndEncryptBytecode(mainProto, buildLayout) {
           }
         }
 
-        // Write flat String Vault buffer
         writeVarUint(vaultBytes.length);
         for (let z = 0; z < vaultBytes.length; z++) {
           writeByte(vaultBytes[z]);
@@ -260,7 +273,7 @@ export function serializeAndEncryptBytecode(mainProto, buildLayout) {
         writeVarUint(jtList.length);
         for (let idx = 0; idx < jtList.length; idx++) {
           const entry = jtList[idx];
-          const jtIdx = idx + 1; // 1-based Lua index
+          const jtIdx = idx + 1;
           const packed = (((entry.stateId & 0x3ff) << 20) | (entry.targetPc & 0xfffff)) >>> 0;
           const stepWord = (jtIdx * jtStep) % 1073741824;
           const mask = ((protoVk ^ entry.targetVk2 ^ jtMask ^ stepWord) & 0x3fffffff) >>> 0;
@@ -371,28 +384,45 @@ export function serializeAndEncryptBytecode(mainProto, buildLayout) {
           writeVarUint(uv.index);
         }
       } else if (section === 'protos') {
+        // Store each child proto as an encrypted lazy blob bound to parent's live vk1
         writeVarUint(proto.protos.length);
         for (const child of proto.protos) {
-          writeProto(child);
+          writeVarUint(child.upvalues.length);
+          for (const uv of child.upvalues) {
+            writeByte(uv.inStack ? 1 : 0);
+            writeVarUint(uv.index);
+          }
+          const blobSalt = crypto.randomInt(1000, 0xfffff);
+          const rawChildBytes = serializeProtoToBytes(child, false);
+          const encChildBytes = encryptChildBlob(rawChildBytes, protoVk, blobSalt);
+          writeVarUint(blobSalt);
+          writeVarUint(encChildBytes.length);
+          for (let b = 0; b < encChildBytes.length; b++) {
+            writeByte(encChildBytes[b]);
+          }
         }
       }
     }
 
-    // Post-order prototype metadata fold (matches Luau readProto)
-    const pTag =
-      (protoKey * 65537 +
-        proto.code.length * 257 +
-        proto.maxReg * 17 +
-        proto.numParams +
-        jtList.length * 31) %
-      4294967296;
-    protoMix = (protoMix ^ pTag) >>> 0;
-    protoMix = (protoMix * protoMixMul) % 4294967296;
+    // Boot-time metadata fold applies only to mainProto (children stay encrypted until invoked)
+    if (isRoot) {
+      const pTag =
+        (protoKey * 65537 +
+          proto.code.length * 257 +
+          proto.maxReg * 17 +
+          proto.numParams +
+          jtList.length * 31) %
+        4294967296;
+      protoMix = (protoMix ^ pTag) >>> 0;
+      protoMix = (protoMix * protoMixMul) % 4294967296;
+    }
+
+    return out;
   }
 
-  writeProto(mainProto);
+  const bytes = serializeProtoToBytes(mainProto, true);
 
-  // Split key derivation across ARX hash + protoMix (derives 2 independent 32-bit key words)
+  // Split key derivation across ARX hash + protoMix
   const integrityHash = computeArxIntegrityHash(bytes, buildLayout);
   const finalKeyWord = (integrityHash ^ protoMix) >>> 0;
   const finalKeyWord2 =
@@ -453,8 +483,8 @@ export function serializeAndEncryptBytecode(mainProto, buildLayout) {
   if (profile.enableMacroCompress) {
     const { compressed, dict } = applyMacroCompression(b85, buildLayout.macroTokens);
     buildLayout.macroDict = dict;
-    return compressed;
+    return buildLayout.payloadPrefix + compressed;
   }
   buildLayout.macroDict = {};
-  return b85;
+  return buildLayout.payloadPrefix + b85;
 }
