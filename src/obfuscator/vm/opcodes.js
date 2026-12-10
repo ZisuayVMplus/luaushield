@@ -9,6 +9,7 @@ export const OP_NAMES = [
   'GETBOX',
   'SETBOX',
   'GETUPVAL',
+  'GETUPVALB',
   'SETUPVAL',
   'GETGLOBAL',
   'SETGLOBAL',
@@ -27,6 +28,13 @@ export const OP_NAMES = [
   'MOD',
   'POW',
   'CONCAT',
+  'ADDK',
+  'SUBK',
+  'RSUBK',
+  'MULK',
+  'DIVK',
+  'RDIVK',
+  'MODK',
   'UNM',
   'NOT',
   'LEN',
@@ -38,7 +46,18 @@ export const OP_NAMES = [
   'JMP',
   'JMPF',
   'JMPT',
+  'LTJMPF',
+  'LEJMPF',
+  'EQJMPF',
+  'NEQJMPF',
+  'LTKJMPF',
+  'LEKJMPF',
+  'GTKJMPF',
+  'GEKJMPF',
   'CALL',
+  'CALL1',
+  'CALLUV1',
+  'CALLUV1B',
   'RETURN',
   'CLOSURE',
   'VARARG',
@@ -48,23 +67,104 @@ export const OP_NAMES = [
   'FORGLOOP',
 ];
 
-const POLY_OPS = new Set([
-  'LOADK',
-  'MOVE',
-  'GETGLOBAL',
-  'GETFIELD',
-  'SETFIELD',
-  'SELF',
-  'ADD',
-  'SUB',
-  'MUL',
-  'JMP',
-  'JMPF',
-  'CALL',
-  'RETURN',
-]);
+const POLY_OPS_NORMAL = ['LOADK', 'MOVE', 'CALL', 'JMP'];
 
-const DECOY_OP_COUNT = 14;
+const POLY_OPS_HEAVY = [
+  'LOADK', 'MOVE', 'GETGLOBAL', 'GETFIELD', 'SETFIELD',
+  'SELF', 'ADD', 'SUB', 'MUL', 'ADDK', 'MULK',
+  'JMP', 'JMPF', 'CALL', 'RETURN',
+];
+
+const POLY_OPS_MAX = [
+  'LOADK', 'MOVE', 'GETUPVAL', 'GETGLOBAL', 'SETGLOBAL',
+  'GETFIELD', 'SETFIELD', 'GETTABLE', 'SETTABLE', 'NEWTABLE',
+  'SELF', 'ADD', 'SUB', 'MUL', 'DIV', 'MOD', 'ADDK', 'SUBK', 'MULK',
+  'CONCAT', 'EQ', 'NEQ', 'LT', 'LE', 'JMP', 'JMPF', 'JMPT',
+  'CALL', 'CALL1', 'CALLUV1', 'RETURN',
+];
+
+export const VM_DENSITY_PROFILES = Object.freeze({
+  normal: Object.freeze({
+    id: 'normal',
+    polyOps: POLY_OPS_NORMAL,
+    polyVariants: 2,
+    hotLoopPolyLimit: 1,
+    decoyOpCount: 8,
+    preFakeProtos: [1, 2],
+    postFakeProtos: [1, 1],
+    fakeProtoMaxDepth: 0,
+    fakeProtoInstRange: [10, 18],
+    fakeProtoConstRange: [5, 10],
+    childFakeProtoChance: 0,
+    maxOpaqueBlocks: 2,
+    opaqueJunkRange: [6, 10],
+    rootDeadTailRange: [12, 18],
+    childDeadTailRange: [4, 8],
+    rootMinConsts: 16,
+    rootExtraConsts: [3, 6],
+    childExtraConsts: [2, 4],
+    payloadTargetChunks: 28,
+    decoyPayloadChunks: 4,
+    compoundNumbers: false,
+  }),
+  heavy: Object.freeze({
+    id: 'heavy',
+    polyOps: POLY_OPS_HEAVY,
+    polyVariants: 2,
+    hotLoopPolyLimit: 1,
+    decoyOpCount: 18,
+    preFakeProtos: [2, 3],
+    postFakeProtos: [1, 2],
+    fakeProtoMaxDepth: 1,
+    fakeProtoInstRange: [16, 30],
+    fakeProtoConstRange: [8, 16],
+    childFakeProtoChance: 0,
+    maxOpaqueBlocks: 5,
+    opaqueJunkRange: [10, 18],
+    rootDeadTailRange: [26, 40],
+    childDeadTailRange: [8, 16],
+    rootMinConsts: 26,
+    rootExtraConsts: [6, 12],
+    childExtraConsts: [4, 8],
+    payloadTargetChunks: 44,
+    decoyPayloadChunks: 8,
+    compoundNumbers: false,
+  }),
+  max: Object.freeze({
+    id: 'max',
+    polyOps: POLY_OPS_MAX,
+    polyVariants: 3,
+    hotLoopPolyLimit: 2,
+    decoyOpCount: 32,
+    preFakeProtos: [4, 6],
+    postFakeProtos: [3, 4],
+    fakeProtoMaxDepth: 2,
+    fakeProtoInstRange: [26, 46],
+    fakeProtoConstRange: [14, 24],
+    childFakeProtoChance: 35,
+    maxOpaqueBlocks: 10,
+    opaqueJunkRange: [16, 28],
+    rootDeadTailRange: [48, 72],
+    childDeadTailRange: [18, 30],
+    rootMinConsts: 50,
+    rootExtraConsts: [14, 24],
+    childExtraConsts: [10, 16],
+    payloadTargetChunks: 75,
+    decoyPayloadChunks: 16,
+    compoundNumbers: true,
+  }),
+});
+
+export function normalizeVmDensity(raw) {
+  if (typeof raw === 'string') {
+    const key = raw.trim().toLowerCase();
+    if (Object.prototype.hasOwnProperty.call(VM_DENSITY_PROFILES, key)) {
+      return key;
+    }
+  }
+  return 'heavy';
+}
+
 const STD_B64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
 const PAD_CANDIDATES = '!#$%&*-.?@^_~';
 
@@ -77,53 +177,53 @@ function shuffleArray(arr) {
   return copy;
 }
 
-export function createBuildLayout() {
-  // Build expanded list of opcode slots (real + polymorphic aliases + decoys)
-  const slotDefs = [];
-  for (const name of OP_NAMES) {
-    slotDefs.push({ kind: 'real', name, variant: 0 });
-    if (POLY_OPS.has(name)) {
-      slotDefs.push({ kind: 'real', name, variant: 1 });
-    }
-  }
-  for (let i = 0; i < DECOY_OP_COUNT; i++) {
-    slotDefs.push({ kind: 'decoy', name: `DECOY_${i}`, variant: i });
-  }
+export function createBuildLayout(rawDensity = 'heavy') {
+  const density = normalizeVmDensity(rawDensity);
+  const profile = VM_DENSITY_PROFILES[density];
+  const polySet = new Set(profile.polyOps);
 
-  const shuffledIds = shuffleArray(slotDefs.map((_, idx) => idx));
-  const opMap = {};
-  const opAliases = {};
-  const decoyOps = [];
   const allSlots = [];
+  const opAliases = {};
+  const decoySlots = [];
 
-  slotDefs.forEach((def, idx) => {
-    const id = shuffledIds[idx];
-    allSlots.push({ id, ...def });
-    if (def.kind === 'real') {
-      if (!opAliases[def.name]) {
-        opAliases[def.name] = [];
-        opMap[def.name] = id;
+  for (const name of OP_NAMES) {
+    opAliases[name] = [];
+    const baseIdx = allSlots.length;
+    allSlots.push({ slotIndex: baseIdx, kind: 'real', name, variant: 0, id: -1, weight: 0 });
+    opAliases[name].push(baseIdx);
+
+    if (polySet.has(name)) {
+      for (let v = 1; v < profile.polyVariants; v++) {
+        const idx = allSlots.length;
+        allSlots.push({ slotIndex: idx, kind: 'real', name, variant: v, id: -1, weight: 0 });
+        opAliases[name].push(idx);
       }
-      opAliases[def.name].push(id);
-    } else {
-      decoyOps.push(id);
     }
-  });
+  }
 
-  function pickOp(name) {
+  for (let i = 0; i < profile.decoyOpCount; i++) {
+    const idx = allSlots.length;
+    allSlots.push({ slotIndex: idx, kind: 'decoy', name: `DECOY_${i}`, variant: i, id: -1, weight: 0 });
+    decoySlots.push(idx);
+  }
+
+  function pickSlot(name, inHotLoop = false) {
     const list = opAliases[name];
     if (!list || list.length === 0) {
       throw new Error(`Unknown opcode: ${name}`);
     }
-    return list.length === 1 ? list[0] : list[crypto.randomInt(0, list.length)];
+    if (list.length === 1) return list[0];
+    const limit = inHotLoop ? Math.min(list.length, profile.hotLoopPolyLimit) : list.length;
+    return limit === 1 ? list[0] : list[crypto.randomInt(0, limit)];
   }
 
-  // Custom shuffled Base64 alphabet & random pad char
   const b64Alphabet = shuffleArray(STD_B64.split('')).join('');
   const b64Pad = PAD_CANDIDATES[crypto.randomInt(0, PAD_CANDIDATES.length)];
   const alphaXorKey = crypto.randomInt(19, 241);
 
-  // Randomized constant type tags (5 unique bytes)
+  const rc4Key = Array.from({ length: 16 }, () => crypto.randomInt(1, 255));
+  const rc4KeyXor = crypto.randomInt(23, 241);
+
   const tagPool = shuffleArray(Array.from({ length: 230 }, (_, i) => i + 15));
   const tags = {
     nil: tagPool[0],
@@ -133,11 +233,9 @@ export function createBuildLayout() {
     str: tagPool[4],
   };
 
-  // Shuffled binary layout order for proto header & sections
-  const headerOrder = shuffleArray(['numParams', 'isVararg', 'maxReg']);
+  const headerOrder = shuffleArray(['numParams', 'isVararg', 'maxReg', 'protoKey']);
   const sectionOrder = shuffleArray(['consts', 'code', 'upvalues', 'protos']);
 
-  // Shuffled numeric array slots for runtime proto struct (zero string keys)
   const slotNames = [
     'numParams',
     'isVararg',
@@ -157,24 +255,27 @@ export function createBuildLayout() {
     protoSlots[n] = slotIndices[i];
   });
 
-  // Safe exact-integer LCG parameters (state * mul < 2^53 in both JS and Luau)
+  // Safe 53-bit integer LCG for Fisher-Yates S-Box
   const sboxSeed = crypto.randomInt(100000, 0x7fffffff);
   const sboxMul = 4 * crypto.randomInt(25000, 240000) + 1;
   const sboxInc = 2 * crypto.randomInt(5000, 490000) + 1;
 
-  const streamSeed = crypto.randomInt(100000, 0x7fffffff);
-  const streamMul = 4 * crypto.randomInt(25000, 240000) + 1;
-  const streamInc = 2 * crypto.randomInt(5000, 490000) + 1;
+  const hookA = crypto.randomInt(1000, 65000);
+  const hookB = crypto.randomInt(1000, 65000);
 
   return {
-    opMap,
-    opAliases,
-    decoyOps,
+    density,
+    profile,
     allSlots,
-    pickOp,
+    opAliases,
+    decoySlots,
+    pickSlot,
+    hotSplit: null,
     b64Alphabet,
     b64Pad,
     alphaXorKey,
+    rc4Key,
+    rc4KeyXor,
     tags,
     headerOrder,
     sectionOrder,
@@ -182,14 +283,16 @@ export function createBuildLayout() {
     sboxSeed,
     sboxMul,
     sboxInc,
-    streamSeed,
-    streamMul,
-    streamInc,
+    hookA,
+    hookB,
+    hookExp: hookA ^ hookB,
     xorKey: crypto.randomInt(17, 251),
     iv: crypto.randomInt(11, 245),
     stepMul: 2 * crypto.randomInt(3, 120) + 1,
     dispMask: crypto.randomInt(13, 249),
-    storedDispMask: 0, // populated by serializer using bytecode checksum
+    storedDispMask: 0,
+    argKey: crypto.randomInt(17, 243),
+    storedArgKey: 0,
     opStep: 2 * crypto.randomInt(3, 121) + 1,
     argStep: crypto.randomInt(5, 113),
     aOff: crypto.randomInt(-3000, 3000),
@@ -199,4 +302,50 @@ export function createBuildLayout() {
     strIdxStep: 2 * crypto.randomInt(3, 117) + 1,
     strPosStep: 2 * crypto.randomInt(3, 117) + 1,
   };
+}
+
+/**
+ * Assigns final opcode IDs after compilation so hot loop opcodes sit in a shallow
+ * frequency-weighted subtree (2-4 ifs) while decoys/rare ops sit deeper.
+ */
+export function finalizeOpcodeLayout(buildLayout, mainProto) {
+  const { allSlots } = buildLayout;
+  const shuffled = shuffleArray(allSlots);
+
+  const hotCandidates = shuffled
+    .filter((s) => s.kind === 'real' && s.weight >= 16)
+    .sort((a, b) => b.weight - a.weight);
+
+  const hotCount = Math.min(hotCandidates.length, 18);
+  const hotSet = new Set(hotCandidates.slice(0, hotCount));
+
+  // Shuffle within hot tier and cold tier independently
+  const hotTier = shuffleArray(Array.from(hotSet));
+  const coldTier = shuffleArray(shuffled.filter((s) => !hotSet.has(s)));
+
+  const hotAtLow = crypto.randomInt(0, 2) === 0;
+  const ordered = hotAtLow ? [...hotTier, ...coldTier] : [...coldTier, ...hotTier];
+
+  ordered.forEach((slot, idx) => {
+    slot.id = idx;
+  });
+
+  if (hotTier.length > 0 && coldTier.length > 0) {
+    buildLayout.hotSplit = {
+      hotAtLow,
+      pivot: hotAtLow ? hotTier.length : coldTier.length,
+    };
+  } else {
+    buildLayout.hotSplit = null;
+  }
+
+  function patchProtoOps(proto) {
+    for (const inst of proto.code) {
+      inst.op = allSlots[inst.slot].id;
+    }
+    for (const child of proto.protos) {
+      patchProtoOps(child);
+    }
+  }
+  patchProtoOps(mainProto);
 }
