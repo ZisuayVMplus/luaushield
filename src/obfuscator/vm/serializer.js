@@ -116,7 +116,7 @@ function computeArxIntegrityHash(bytes, buildLayout) {
   buildLayout.arxSMask = (h & 0xff) ^ 115;
   buildLayout.charProbe = charProbe;
 
-  // Stage 3: Branchless Data-Flow Anti-Tamper Probes (deleting any probe corrupts all keys)
+  // Stage 3: Branchless Data-Flow Anti-Tamper Probes
   h = mixWord(h, (hookA ^ hookB) >>> 0);
   h = mixWord(h, charProbe >>> 0);
   h = mixWord(h, C_CLOSURE_SIG);
@@ -129,6 +129,14 @@ function computeArxIntegrityHash(bytes, buildLayout) {
 export function serializeAndEncryptBytecode(mainProto, buildLayout) {
   const bytes = [];
   const { tags, vmBanks, colOff, colSign, profile } = buildLayout;
+
+  // Per-build masks for UNPACK_INST single-instruction self-unpacking
+  const unpackMaskA = crypto.randomInt(0x100000, 0x0fffffff);
+  const unpackMaskB = crypto.randomInt(0x1000, 0xfffff);
+  const unpackMaskC = crypto.randomInt(0x1000, 0xfffff);
+  buildLayout.unpackMaskA = unpackMaskA;
+  buildLayout.unpackMaskB = unpackMaskB;
+  buildLayout.unpackMaskC = unpackMaskC;
 
   // Per-build rolling accumulator bound to every deserialized prototype's metadata
   const protoMixSeed = crypto.randomInt(0x100000, 0x1fffffff);
@@ -164,6 +172,10 @@ export function serializeAndEncryptBytecode(mainProto, buildLayout) {
 
   function writeProto(proto) {
     const protoKey = proto.protoKey;
+    const protoVk = (proto.postPrologueVk ?? 0) >>> 0;
+    const vk0 = protoVk & 0xff;
+    const vk1 = (protoVk >>> 8) & 0xff;
+    const vk2 = (protoVk >>> 16) & 0xff;
 
     for (const field of buildLayout.headerOrder) {
       if (field === 'numParams') writeVarUint(proto.numParams);
@@ -188,13 +200,11 @@ export function serializeAndEncryptBytecode(mainProto, buildLayout) {
           } else if (c.type === 'str') {
             writeByte(tags.str);
             writeVarUint(c.bytes.length);
+            // vk-bound lazy string stream cipher (cannot be dumped outside real execution)
+            const sBase = buildLayout.strKey + protoKey + vk0 + ci * buildLayout.strIdxStep;
+            const sStep = buildLayout.strPosStep + vk1;
             for (let j = 0; j < c.bytes.length; j++) {
-              const sk =
-                (buildLayout.strKey +
-                  protoKey +
-                  ci * buildLayout.strIdxStep +
-                  j * buildLayout.strPosStep) &
-                0xff;
+              const sk = ((sBase + j * sStep) & 0xff) ^ vk2;
               writeByte(c.bytes[j] ^ sk);
             }
           }
@@ -222,6 +232,49 @@ export function serializeAndEncryptBytecode(mainProto, buildLayout) {
           cols[bank.colPerm[2]] = phys[1];
           cols[bank.colPerm[3]] = phys[2];
           colsList[idx] = cols;
+        }
+
+        // Pass 1.5: Wrap eligible instructions with UNPACK_INST (single-instruction self-unpack)
+        for (let idx = 0; idx < codeLen; idx++) {
+          const inst = proto.code[idx];
+          if (!inst.canUnpack) continue;
+
+          const bank = vmBanks[inst.vmIdx ?? 0];
+          const cols = colsList[idx];
+          const origOp = cols[bank.colPerm[0]];
+          const origP0 = cols[bank.colPerm[1]];
+          const origP1 = cols[bank.colPerm[2]];
+          const origP2 = cols[bank.colPerm[3]];
+
+          // Verify strict bit-width safety (8-bit op + 20-bit biased signed operands)
+          if (
+            origOp < 0 || origOp > 255 ||
+            origP0 < -128 || origP0 > 1048000 ||
+            origP1 < -128 || origP1 > 1048000 ||
+            origP2 < -128 || origP2 > 1048000
+          ) {
+            continue;
+          }
+
+          const packed0 = (((origOp & 0xff) << 20) | ((origP0 + 128) & 0xfffff)) >>> 0;
+          const uA = (packed0 ^ (protoVk & 0x0fffffff) ^ unpackMaskA) >>> 0;
+          const uB = (((origP1 + 128) & 0xfffff) ^ ((protoVk >>> 4) & 0xfffff) ^ unpackMaskB) >>> 0;
+          const uC = (((origP2 + 128) & 0xfffff) ^ ((protoVk >>> 9) & 0xfffff) ^ unpackMaskC) >>> 0;
+
+          const uSlotIdx = bank.pickSlot('UNPACK_INST', false);
+          const uSlot = bank.allSlots[uSlotIdx];
+          const uPerm = uSlot.perm;
+          const uPhys = [0, 0, 0];
+          uPhys[uPerm[0]] = uA;
+          uPhys[uPerm[1]] = uB;
+          uPhys[uPerm[2]] = uC;
+
+          const uCols = [0, 0, 0, 0];
+          uCols[bank.colPerm[0]] = uSlot.id;
+          uCols[bank.colPerm[1]] = uPhys[0];
+          uCols[bank.colPerm[2]] = uPhys[1];
+          uCols[bank.colPerm[3]] = uPhys[2];
+          colsList[idx] = uCols;
         }
 
         // Pass 2: Apply per-block self-modifying encryption for every DECRYPT_BLK header
@@ -272,7 +325,7 @@ export function serializeAndEncryptBytecode(mainProto, buildLayout) {
     const pTag =
       (protoKey * 65537 + proto.code.length * 257 + proto.maxReg * 17 + proto.numParams) %
       4294967296;
-    protoMix = ((protoMix ^ pTag) >>> 0);
+    protoMix = (protoMix ^ pTag) >>> 0;
     protoMix = (protoMix * protoMixMul) % 4294967296;
   }
 
