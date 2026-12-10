@@ -1,4 +1,4 @@
-import crypto from 'node:crypto';
+import { xorshift29 } from './opcodes.js';
 
 function encodeCustomBase85(uint8, alphabet) {
   let out = '';
@@ -27,6 +27,45 @@ function encodeCustomBase85(uint8, alphabet) {
     }
   }
   return out;
+}
+
+function applyMacroCompression(b85Str, macroTokens) {
+  const tokenSet = new Set(macroTokens);
+  const dict = {};
+  let cur = b85Str;
+
+  for (const tok of macroTokens) {
+    const counts = new Map();
+    const lastEnd = new Map();
+
+    for (let i = 0; i <= cur.length - 3; i++) {
+      const c0 = cur[i];
+      const c1 = cur[i + 1];
+      const c2 = cur[i + 2];
+      if (tokenSet.has(c0) || tokenSet.has(c1) || tokenSet.has(c2)) continue;
+
+      const sub = c0 + c1 + c2;
+      const prev = lastEnd.get(sub);
+      if (prev !== undefined && i < prev) continue;
+      counts.set(sub, (counts.get(sub) || 0) + 1);
+      lastEnd.set(sub, i + 3);
+    }
+
+    let bestSub = null;
+    let bestCount = 3;
+    for (const [sub, cnt] of counts.entries()) {
+      if (cnt > bestCount) {
+        bestCount = cnt;
+        bestSub = sub;
+      }
+    }
+
+    if (!bestSub) break;
+    dict[tok] = bestSub;
+    cur = cur.split(bestSub).join(tok);
+  }
+
+  return { compressed: cur, dict };
 }
 
 function computeArxIntegrityHash(bytes, buildLayout) {
@@ -62,24 +101,25 @@ function computeArxIntegrityHash(bytes, buildLayout) {
 
 export function serializeAndEncryptBytecode(mainProto, buildLayout) {
   const bytes = [];
-  const { tags, allSlots } = buildLayout;
+  const { tags, vmBanks, colOff, colSign, profile } = buildLayout;
 
   function writeByte(b) {
     bytes.push(b & 0xff);
   }
 
+  // Exact 53-bit arithmetic LEB128 (matches Luau readVarUint without 32-bit overflow)
   function writeVarUint(n) {
-    let val = n >>> 0;
-    while (val >= 0x80) {
-      writeByte((val & 0x7f) | 0x80);
-      val >>>= 7;
+    let val = Math.floor(n);
+    while (val >= 128) {
+      writeByte((val % 128) | 0x80);
+      val = Math.floor(val / 128);
     }
     writeByte(val);
   }
 
   function writeVarInt(n) {
-    const zigzag = (n << 1) ^ (n >> 31);
-    writeVarUint(zigzag >>> 0);
+    const zigzag = n >= 0 ? n * 2 : (-n) * 2 - 1;
+    writeVarUint(zigzag);
   }
 
   function writeFloat64(num) {
@@ -89,13 +129,14 @@ export function serializeAndEncryptBytecode(mainProto, buildLayout) {
   }
 
   function writeProto(proto) {
-    const protoKey = crypto.randomInt(1, 255);
+    const protoKey = proto.protoKey;
 
     for (const field of buildLayout.headerOrder) {
       if (field === 'numParams') writeVarUint(proto.numParams);
       else if (field === 'isVararg') writeByte(proto.isVararg ? 1 : 0);
       else if (field === 'maxReg') writeVarUint(proto.maxReg);
       else if (field === 'protoKey') writeByte(protoKey ^ buildLayout.dispMask);
+      else if (field === 'entryVm') writeVarUint(proto.entryVmState ^ buildLayout.dispMask);
     }
 
     for (const section of buildLayout.sectionOrder) {
@@ -125,25 +166,59 @@ export function serializeAndEncryptBytecode(mainProto, buildLayout) {
           }
         }
       } else if (section === 'code') {
-        writeVarUint(proto.code.length);
-        for (let idx = 0; idx < proto.code.length; idx++) {
-          const pc = idx + 1;
-          const inst = proto.code[idx];
-          const opMask =
-            (buildLayout.dispMask + protoKey + ((pc * buildLayout.opStep) & 0xff)) & 0xff;
-          writeByte(inst.op ^ opMask);
+        const codeLen = proto.code.length;
+        writeVarUint(codeLen);
 
-          // Per-slot operand lane permutation (A/B/C scrambled uniquely per opcode slot)
-          const perm = allSlots[inst.slot].perm;
+        // Pass 1: Map each instruction into its VM bank's permuted 4 columns [c0, c1, c2, c3]
+        const colsList = new Array(codeLen);
+        for (let idx = 0; idx < codeLen; idx++) {
+          const inst = proto.code[idx];
+          const bank = vmBanks[inst.vmIdx ?? 0];
+          const slotObj = bank.allSlots[inst.slot];
+          const perm = inst.isFusedTail && slotObj.perm2 ? slotObj.perm2 : slotObj.perm;
+
           const phys = [0, 0, 0];
           phys[perm[0]] = inst.a;
           phys[perm[1]] = inst.b;
           phys[perm[2]] = inst.c;
 
+          const cols = [0, 0, 0, 0];
+          cols[bank.colPerm[0]] = inst.op;
+          cols[bank.colPerm[1]] = phys[0];
+          cols[bank.colPerm[2]] = phys[1];
+          cols[bank.colPerm[3]] = phys[2];
+          colsList[idx] = cols;
+        }
+
+        // Pass 2: Apply per-block self-modifying encryption for every DECRYPT_BLK header
+        for (let idx = 0; idx < codeLen; idx++) {
+          const inst = proto.code[idx];
+          if (inst.opName === 'DECRYPT_BLK' && typeof inst.encryptSeed === 'number') {
+            let k = inst.encryptSeed >>> 0;
+            const encLen = inst.b;
+            for (let step = 1; step <= encLen; step++) {
+              k = xorshift29(k);
+              const target = colsList[idx + step];
+              target[0] += k & 255;
+              target[1] -= (k >>> 7) & 255;
+              target[2] += (k >>> 14) & 255;
+              target[3] -= (k >>> 21) & 255;
+            }
+          }
+        }
+
+        // Pass 3: Serialize all 4 columns symmetrically with static rolling offsets
+        for (let idx = 0; idx < codeLen; idx++) {
+          const pc = idx + 1;
+          const cols = colsList[idx];
           const rOff = (pc * buildLayout.argStep + protoKey) % 127;
-          writeVarInt(phys[0] + buildLayout.aOff + buildLayout.argKey + rOff);
-          writeVarInt(phys[1] + buildLayout.bOff - buildLayout.argKey - rOff);
-          writeVarInt(phys[2] + buildLayout.cOff + buildLayout.argKey + ((rOff * 3) % 97));
+          const rOff2 = (rOff * 3) % 97;
+          const rOff3 = (rOff * 5) % 89;
+
+          writeVarInt(cols[0] + colOff[0] + colSign[0] * (buildLayout.argKey + rOff));
+          writeVarInt(cols[1] + colOff[1] + colSign[1] * (buildLayout.argKey + rOff));
+          writeVarInt(cols[2] + colOff[2] + colSign[2] * (buildLayout.argKey + rOff2));
+          writeVarInt(cols[3] + colOff[3] + colSign[3] * (buildLayout.argKey + rOff3));
         }
       } else if (section === 'upvalues') {
         writeVarUint(proto.upvalues.length);
@@ -162,7 +237,7 @@ export function serializeAndEncryptBytecode(mainProto, buildLayout) {
 
   writeProto(mainProto);
 
-  // 32-bit ARX + FNV-1a Integrity Mixer binding dispMask, argKey, and lazy string key
+  // 32-bit ARX + FNV-1a Integrity Mixer binding dispMask, argKey, strKey, and 29-bit vKey
   const integrityHash = computeArxIntegrityHash(bytes, buildLayout);
   const h0 = integrityHash & 0xff;
   const h1 = (integrityHash >>> 8) & 0xff;
@@ -171,6 +246,7 @@ export function serializeAndEncryptBytecode(mainProto, buildLayout) {
   buildLayout.storedDispMask = buildLayout.dispMask ^ h0;
   buildLayout.storedArgKey = buildLayout.argKey ^ h1;
   buildLayout.storedStrKey = buildLayout.strKey ^ h2;
+  buildLayout.storedVKey = (buildLayout.vKey ^ (integrityHash & 0x1fffffff)) >>> 0;
 
   // Layer 1: Dynamic Fisher-Yates S-Box
   const sbox = new Uint8Array(256);
@@ -216,5 +292,12 @@ export function serializeAndEncryptBytecode(mainProto, buildLayout) {
     prev = cipherByte;
   }
 
-  return encodeCustomBase85(encrypted, buildLayout.b85Alphabet);
+  const b85 = encodeCustomBase85(encrypted, buildLayout.b85Alphabet);
+  if (profile.enableMacroCompress) {
+    const { compressed, dict } = applyMacroCompression(b85, buildLayout.macroTokens);
+    buildLayout.macroDict = dict;
+    return compressed;
+  }
+  buildLayout.macroDict = {};
+  return b85;
 }
