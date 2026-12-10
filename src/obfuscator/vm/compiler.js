@@ -1,1173 +1,550 @@
-const COMPOUND_TO_BIN = {
-  '+=': '+',
-  '-=': '-',
-  '*=': '*',
-  '/=': '/',
-  '//=': '//',
-  '%=': '%',
-  '^=': '^',
-  '..=': '..',
-};
+import crypto from 'node:crypto';
 
-const BIN_OP_MAP = {
-  '+': 'ADD',
-  '-': 'SUB',
-  '*': 'MUL',
-  '/': 'DIV',
-  '//': 'IDIV',
-  '%': 'MOD',
-  '^': 'POW',
-  '..': 'CONCAT',
-  '==': 'EQ',
-  '~=': 'NEQ',
-  '<': 'LT',
-  '<=': 'LE',
-};
-
-/**
- * Pass 1: วิเคราะห์ Lexical Scope เพื่อหาว่าตัวแปร local ตัวไหนถูก closure ภายในจับไปใช้ (captured)
- * ตัวแปรที่ถูก capture จะถูกเก็บใน Box ({ value }) อัตโนมัติ ทำให้แก้ไขค่าข้ามฟังก์ชันได้เหมือน Luau แท้ 100%
- */
-function analyzeCaptures(chunk) {
-  let nextSymId = 1;
-  const capturedSymbols = new Set();
-  const nodeSymbols = new WeakMap();
-
-  function createScope(parent, fnDepth) {
-    return { parent, fnDepth, locals: new Map() };
-  }
-
-  function declare(scope, name, tagNode = null) {
-    const sym = { id: nextSymId++, name, fnDepth: scope.fnDepth };
-    scope.locals.set(name, sym);
-    if (tagNode) nodeSymbols.set(tagNode, sym);
-    return sym;
-  }
-
-  function resolve(scope, name) {
-    let cur = scope;
-    while (cur) {
-      if (cur.locals.has(name)) {
-        const sym = cur.locals.get(name);
-        if (sym.fnDepth < scope.fnDepth) {
-          capturedSymbols.add(sym.id);
-        }
-        return sym;
+function createIdentGenerator() {
+  const used = new Set();
+  const prefixes = ['l', 'I', 'O'];
+  const chars = ['l', 'I', '1', '0', 'O', '_'];
+  return function nextIdent() {
+    while (true) {
+      let s = prefixes[crypto.randomInt(0, prefixes.length)];
+      const len = crypto.randomInt(9, 14);
+      for (let i = 0; i < len; i++) {
+        s += chars[crypto.randomInt(0, chars.length)];
       }
-      cur = cur.parent;
-    }
-    return null;
-  }
-
-  function walkBlock(stmts, scope) {
-    for (const stmt of stmts) walkStmt(stmt, scope);
-  }
-
-  function walkFunction(fnNode, outerScope, fnNameNode = null) {
-    if (fnNameNode) {
-      declare(outerScope, fnNameNode.name, fnNameNode);
-    }
-    const fnScope = createScope(outerScope, outerScope.fnDepth + 1);
-    if (fnNode.isMethod) {
-      declare(fnScope, 'self', fnNode);
-    }
-    for (const p of fnNode.params) {
-      declare(fnScope, p.name, p);
-    }
-    walkBlock(fnNode.body, fnScope);
-  }
-
-  function walkStmt(stmt, scope) {
-    if (!stmt) return;
-    switch (stmt.type) {
-      case 'LocalStatement':
-        for (const expr of stmt.init) walkExpr(expr, scope);
-        for (const id of stmt.names) declare(scope, id.name, id);
-        break;
-      case 'LocalFunctionStatement':
-        walkFunction(stmt, scope, stmt.name);
-        break;
-      case 'FunctionStatement':
-        walkExpr(stmt.target, scope);
-        walkFunction(stmt, scope, null);
-        break;
-      case 'AssignmentStatement':
-        for (const t of stmt.targets) walkExpr(t, scope);
-        for (const v of stmt.values) walkExpr(v, scope);
-        break;
-      case 'CompoundAssignmentStatement':
-        walkExpr(stmt.target, scope);
-        walkExpr(stmt.value, scope);
-        break;
-      case 'CallStatement':
-        walkExpr(stmt.expression, scope);
-        break;
-      case 'IfStatement':
-        for (const b of stmt.branches) {
-          walkExpr(b.condition, scope);
-          walkBlock(b.body, createScope(scope, scope.fnDepth));
-        }
-        if (stmt.alternate) {
-          walkBlock(stmt.alternate, createScope(scope, scope.fnDepth));
-        }
-        break;
-      case 'WhileStatement':
-        walkExpr(stmt.condition, scope);
-        walkBlock(stmt.body, createScope(scope, scope.fnDepth));
-        break;
-      case 'RepeatStatement': {
-        const repScope = createScope(scope, scope.fnDepth);
-        walkBlock(stmt.body, repScope);
-        walkExpr(stmt.condition, repScope);
-        break;
+      if (!used.has(s)) {
+        used.add(s);
+        return s;
       }
-      case 'ForNumericStatement': {
-        walkExpr(stmt.init, scope);
-        walkExpr(stmt.limit, scope);
-        if (stmt.step) walkExpr(stmt.step, scope);
-        const forScope = createScope(scope, scope.fnDepth);
-        declare(forScope, stmt.variable.name, stmt.variable);
-        walkBlock(stmt.body, forScope);
-        break;
-      }
-      case 'ForGenericStatement': {
-        for (const it of stmt.iterators) walkExpr(it, scope);
-        const forScope = createScope(scope, scope.fnDepth);
-        for (const v of stmt.variables) declare(forScope, v.name, v);
-        walkBlock(stmt.body, forScope);
-        break;
-      }
-      case 'DoStatement':
-        walkBlock(stmt.body, createScope(scope, scope.fnDepth));
-        break;
-      case 'ReturnStatement':
-        for (const v of stmt.values) walkExpr(v, scope);
-        break;
     }
-  }
-
-  function walkExpr(expr, scope) {
-    if (!expr) return;
-    switch (expr.type) {
-      case 'Identifier':
-        resolve(scope, expr.name);
-        break;
-      case 'MemberExpression':
-        walkExpr(expr.base, scope);
-        break;
-      case 'IndexExpression':
-        walkExpr(expr.base, scope);
-        walkExpr(expr.index, scope);
-        break;
-      case 'CallExpression':
-        walkExpr(expr.callee, scope);
-        for (const a of expr.args) walkExpr(a, scope);
-        break;
-      case 'MethodCallExpression':
-        walkExpr(expr.base, scope);
-        for (const a of expr.args) walkExpr(a, scope);
-        break;
-      case 'BinaryExpression':
-        walkExpr(expr.left, scope);
-        walkExpr(expr.right, scope);
-        break;
-      case 'UnaryExpression':
-        walkExpr(expr.argument, scope);
-        break;
-      case 'ParenExpression':
-        walkExpr(expr.expression, scope);
-        break;
-      case 'FunctionExpression':
-        walkFunction(expr, scope, null);
-        break;
-      case 'TableConstructor':
-        for (const f of expr.fields) {
-          if (f.type === 'TableComputedKey') {
-            walkExpr(f.key, scope);
-            walkExpr(f.value, scope);
-          } else {
-            walkExpr(f.value, scope);
-          }
-        }
-        break;
-      case 'IfExpression':
-        for (const b of expr.branches) {
-          walkExpr(b.condition, scope);
-          walkExpr(b.value, scope);
-        }
-        walkExpr(expr.alternate, scope);
-        break;
-      case 'InterpolatedString':
-        for (const e of expr.expressions) walkExpr(e, scope);
-        break;
-    }
-  }
-
-  const rootScope = createScope(null, 0);
-  walkBlock(chunk.body, rootScope);
-  return { capturedSymbols, nodeSymbols };
+  };
 }
 
-function isMultiResultExpr(expr) {
-  return (
-    expr &&
-    (expr.type === 'CallExpression' ||
-      expr.type === 'MethodCallExpression' ||
-      expr.type === 'VarargLiteral')
-  );
-}
+export function buildLuauVmWrapper(encryptedB64, buildLayout, options = {}) {
+  const id = createIdentGenerator();
 
-export function compileChunkToBytecode(chunk, buildLayout) {
-  const { opMap } = buildLayout;
-  const { capturedSymbols, nodeSymbols } = analyzeCaptures(chunk);
-  let stats = { functions: 0, instructions: 0, constants: 0 };
+  const v = {
+    payload: id(),
+    b64Alpha: id(),
+    b64Map: id(),
+    decodeB64: id(),
+    bytes: id(),
+    pos: id(),
+    readByte: id(),
+    readVarUint: id(),
+    readVarInt: id(),
+    readF64: id(),
+    readProto: id(),
+    state: id(),
+    xorKey: id(),
+    dispMask: id(),
+    bxor: id(),
+    band: id(),
+    rshift: id(),
+    lshift: id(),
+    schar: id(),
+    sbyte: id(),
+    tunpack: id(),
+    tpack: id(),
+    tcreate: id(),
+    tclear: id(),
+    tconcat: id(),
+    mfloor: id(),
+    mldexp: id(),
+    env: id(),
+    wrapProto: id(),
+    mainProto: id(),
+  };
 
-  function compileProto(fnInfo, parentCtx) {
-    stats.functions++;
-    const code = [];
-    const consts = [];
-    const constCache = new Map();
-    const protos = [];
-    const upvalues = []; // { inStack: boolean, index: number (1-based) }
-    const upvalueMap = new Map(); // symId -> upvalIndex (1-based)
+  const op = buildLayout.opMap;
 
-    let regTop = 1; // 1-based register pointer for Luau VM
-    let maxReg = 1;
-    let activeScope = null;
-    const loopStack = [];
+  const handlers = [
+    { code: op.LOADK, body: `R[A] = K[B]` },
+    { code: op.LOADNIL, body: `for i = A, A + B - 1 do R[i] = nil end` },
+    { code: op.LOADBOOL, body: `R[A] = (B ~= 0); if C ~= 0 then pc = pc + 1 end` },
+    { code: op.MOVE, body: `R[A] = R[B]` },
+    { code: op.NEWBOX, body: `R[A] = { R[B] }` },
+    { code: op.GETBOX, body: `R[A] = R[B][1]` },
+    { code: op.SETBOX, body: `R[B][1] = R[A]` },
+    { code: op.GETUPVAL, body: `R[A] = upvals[B][1]` },
+    { code: op.SETUPVAL, body: `upvals[B][1] = R[A]` },
+    { code: op.GETGLOBAL, body: `R[A] = ${v.env}[K[B]]` },
+    { code: op.SETGLOBAL, body: `${v.env}[K[B]] = R[A]` },
+    { code: op.NEWTABLE, body: `R[A] = {}` },
+    { code: op.GETTABLE, body: `R[A] = R[B][R[C]]` },
+    { code: op.SETTABLE, body: `R[A][R[B]] = R[C]` },
+    { code: op.GETFIELD, body: `R[A] = R[B][K[C]]` },
+    { code: op.SETFIELD, body: `R[A][K[B]] = R[C]` },
+    {
+      code: op.SETLIST,
+      body: `local tbl = R[A]; local lim = (B == -1) and (top - A) or B; for i = 1, lim do tbl[C + i - 1] = R[A + i] end`,
+    },
+    { code: op.SELF, body: `local obj = R[B]; R[A + 1] = obj; R[A] = obj[K[C]]` },
+    { code: op.ADD, body: `R[A] = R[B] + R[C]` },
+    { code: op.SUB, body: `R[A] = R[B] - R[C]` },
+    { code: op.MUL, body: `R[A] = R[B] * R[C]` },
+    { code: op.DIV, body: `R[A] = R[B] / R[C]` },
+    { code: op.IDIV, body: `R[A] = ${v.mfloor}(R[B] / R[C])` },
+    { code: op.MOD, body: `R[A] = R[B] % R[C]` },
+    { code: op.POW, body: `R[A] = R[B] ^ R[C]` },
+    { code: op.CONCAT, body: `R[A] = R[B] .. R[C]` },
+    { code: op.UNM, body: `R[A] = -R[B]` },
+    { code: op.NOT, body: `R[A] = not R[B]` },
+    { code: op.LEN, body: `R[A] = #R[B]` },
+    { code: op.TOSTR, body: `R[A] = tostring(R[B])` },
+    { code: op.EQ, body: `R[A] = (R[B] == R[C])` },
+    { code: op.NEQ, body: `R[A] = (R[B] ~= R[C])` },
+    { code: op.LT, body: `R[A] = (R[B] < R[C])` },
+    { code: op.LE, body: `R[A] = (R[B] <= R[C])` },
+    { code: op.JMP, body: `pc = B` },
+    { code: op.JMPF, body: `if not R[A] then pc = B end` },
+    { code: op.JMPT, body: `if R[A] then pc = B end` },
+    {
+      code: op.CALL,
+      body: `
+        local fn = R[A]
+        if C == 1 then
+          if B == 0 then
+            R[A] = fn()
+          elseif B == 1 then
+            R[A] = fn(R[A + 1])
+          elseif B == 2 then
+            R[A] = fn(R[A + 1], R[A + 2])
+          elseif B == 3 then
+            R[A] = fn(R[A + 1], R[A + 2], R[A + 3])
+          elseif B == 4 then
+            R[A] = fn(R[A + 1], R[A + 2], R[A + 3], R[A + 4])
+          else
+            local argc = (B == -1) and (top - A) or B
+            R[A] = fn(${v.tunpack}(R, A + 1, A + argc))
+          end
+          top = A
+        elseif C == 0 then
+          if B == 0 then
+            fn()
+          elseif B == 1 then
+            fn(R[A + 1])
+          elseif B == 2 then
+            fn(R[A + 1], R[A + 2])
+          elseif B == 3 then
+            fn(R[A + 1], R[A + 2], R[A + 3])
+          elseif B == 4 then
+            fn(R[A + 1], R[A + 2], R[A + 3], R[A + 4])
+          else
+            local argc = (B == -1) and (top - A) or B
+            fn(${v.tunpack}(R, A + 1, A + argc))
+          end
+        else
+          local argc = (B == -1) and (top - A) or B
+          local res = ${v.tpack}(fn(${v.tunpack}(R, A + 1, A + argc)))
+          if C == -1 then
+            for i = 1, res.n do R[A + i - 1] = res[i] end
+            top = A + res.n - 1
+          else
+            for i = 1, C do R[A + i - 1] = res[i] end
+            top = A + C - 1
+          end
+        end
+      `,
+    },
+    {
+      code: op.RETURN,
+      body: `
+        if B == 0 then
+          if ${v.tclear} then ${v.tclear}(R); proto._p = R end
+          return
+        elseif B == 1 then
+          local rv = R[A]
+          if ${v.tclear} then ${v.tclear}(R); proto._p = R end
+          return rv
+        end
+        local cnt = (B == -1) and (top - A + 1) or B
+        if cnt <= 0 then
+          if ${v.tclear} then ${v.tclear}(R); proto._p = R end
+          return
+        end
+        return ${v.tunpack}(R, A, A + cnt - 1)
+      `,
+    },
+    {
+      code: op.CLOSURE,
+      body: `
+        local subProto = protos[B]
+        local uvDesc = subProto.uv
+        local uvLen = #uvDesc
+        if uvLen == 0 then
+          R[A] = ${v.wrapProto}(subProto, nil)
+        else
+          local childUpvals = ${v.tcreate}(uvLen)
+          for i = 1, uvLen do
+            local desc = uvDesc[i]
+            if desc[1] == 1 then
+              childUpvals[i] = R[desc[2]]
+            else
+              childUpvals[i] = upvals[desc[2]]
+            end
+          end
+          R[A] = ${v.wrapProto}(subProto, childUpvals)
+        end
+      `,
+    },
+    {
+      code: op.VARARG,
+      body: `
+        local cnt = (B == -1) and varargCount or B
+        for i = 1, cnt do R[A + i - 1] = varargs[i] end
+        top = A + cnt - 1
+      `,
+    },
+    {
+      code: op.FORPREP,
+      body: `
+        R[A] = tonumber(R[A])
+        R[A + 1] = tonumber(R[A + 1])
+        R[A + 2] = tonumber(R[A + 2])
+        R[A] = R[A] - R[A + 2]
+        pc = B
+      `,
+    },
+    {
+      code: op.FORLOOP,
+      body: `
+        local step = R[A + 2]
+        local idx = R[A] + step
+        local limit = R[A + 1]
+        if (step > 0 and idx <= limit) or (step <= 0 and idx >= limit) then
+          R[A] = idx
+          R[A + 3] = idx
+          pc = B
+        end
+      `,
+    },
+    {
+      code: op.FORGPREP,
+      body: `
+        if type(R[A]) == "table" then
+          local mt = getmetatable(R[A])
+          if type(mt) == "table" and mt.__iter then
+            R[A], R[A + 1], R[A + 2] = mt.__iter(R[A])
+          else
+            R[A + 1] = R[A]
+            R[A] = next
+            R[A + 2] = nil
+          end
+        end
+        pc = B
+      `,
+    },
+    {
+      code: op.FORGLOOP,
+      body: `
+        if C == 2 then
+          local k, val = R[A](R[A + 1], R[A + 2])
+          if k ~= nil then
+            R[A + 2] = k
+            R[A + 3] = k
+            R[A + 4] = val
+            pc = B
+          end
+        elseif C == 1 then
+          local k = R[A](R[A + 1], R[A + 2])
+          if k ~= nil then
+            R[A + 2] = k
+            R[A + 3] = k
+            pc = B
+          end
+        else
+          local res = ${v.tpack}(R[A](R[A + 1], R[A + 2]))
+          if res[1] ~= nil then
+            R[A + 2] = res[1]
+            for i = 1, C do R[A + 2 + i] = res[i] end
+            pc = B
+          end
+        end
+      `,
+    },
+  ];
 
-    function allocReg() {
-      const r = regTop++;
-      if (r > maxReg) maxReg = r;
-      return r;
+  handlers.sort((a, b) => a.code - b.code);
+
+  function buildDispatchTree(slice) {
+    if (slice.length === 1) {
+      return slice[0].body.trim();
     }
-
-    function freeTo(targetTop) {
-      regTop = targetTop;
-    }
-
-    function emit(opName, a = 0, b = 0, c = 0) {
-      stats.instructions++;
-      code.push({ op: opMap[opName], opName, a, b, c });
-      return code.length; // 1-based PC
-    }
-
-    function currentPc() {
-      return code.length + 1;
-    }
-
-    function patchJump(pc1Based, targetPc1Based) {
-      code[pc1Based - 1].b = targetPc1Based;
-    }
-
-    function addNilConst() {
-      if (constCache.has('nil')) return constCache.get('nil');
-      consts.push({ type: 'nil' });
-      const idx = consts.length;
-      constCache.set('nil', idx);
-      stats.constants++;
-      return idx;
-    }
-
-    function addBoolConst(val) {
-      const key = `bool:${val}`;
-      if (constCache.has(key)) return constCache.get(key);
-      consts.push({ type: 'bool', value: Boolean(val) });
-      const idx = consts.length;
-      constCache.set(key, idx);
-      stats.constants++;
-      return idx;
-    }
-
-    function addNumConst(val) {
-      const key = `num:${Object.is(val, -0) ? '-0' : val}`;
-      if (constCache.has(key)) return constCache.get(key);
-      consts.push({ type: 'num', value: Number(val) });
-      const idx = consts.length;
-      constCache.set(key, idx);
-      stats.constants++;
-      return idx;
-    }
-
-    function addBytesConst(bytes) {
-      const arr = Array.from(bytes);
-      const key = `str:${arr.join(',')}`;
-      if (constCache.has(key)) return constCache.get(key);
-      consts.push({ type: 'str', bytes: arr });
-      const idx = consts.length;
-      constCache.set(key, idx);
-      stats.constants++;
-      return idx;
-    }
-
-    function addAsciiConst(str) {
-      const bytes = Array.from(Buffer.from(str, 'utf8'));
-      return addBytesConst(bytes);
-    }
-
-    function pushScope() {
-      activeScope = {
-        parent: activeScope,
-        vars: new Map(), // name -> { reg, boxed, symId }
-        savedRegTop: regTop,
-      };
-      return activeScope;
-    }
-
-    function popScope() {
-      if (activeScope) {
-        freeTo(activeScope.savedRegTop);
-        activeScope = activeScope.parent;
-      }
-    }
-
-    function bindLocal(name, tagNode, preAllocatedReg = null, forceBox = false) {
-      const sym = tagNode ? nodeSymbols.get(tagNode) : null;
-      const boxed = forceBox || (sym ? capturedSymbols.has(sym.id) : false);
-      const reg = preAllocatedReg !== null ? preAllocatedReg : allocReg();
-      const entry = { reg, boxed, symId: sym ? sym.id : null };
-      activeScope.vars.set(name, entry);
-      return entry;
-    }
-
-    function resolveUpvalue(symId) {
-      if (upvalueMap.has(symId)) return upvalueMap.get(symId);
-      if (!parentCtx) return null;
-
-      // Check parent's local registers
-      const parentLocal = parentCtx.findLocalBySymId(symId);
-      if (parentLocal) {
-        upvalues.push({ inStack: true, index: parentLocal.reg });
-        const idx = upvalues.length;
-        upvalueMap.set(symId, idx);
-        return idx;
-      }
-
-      // Recursively resolve through parent's upvalues
-      const parentUpval = parentCtx.resolveUpvalue(symId);
-      if (parentUpval !== null) {
-        upvalues.push({ inStack: false, index: parentUpval });
-        const idx = upvalues.length;
-        upvalueMap.set(symId, idx);
-        return idx;
-      }
-
-      return null;
-    }
-
-    function findLocalBySymId(symId) {
-      let cur = activeScope;
-      while (cur) {
-        for (const entry of cur.vars.values()) {
-          if (entry.symId === symId) return entry;
-        }
-        cur = cur.parent;
-      }
-      return null;
-    }
-
-    function lookupVar(name) {
-      let cur = activeScope;
-      while (cur) {
-        if (cur.vars.has(name)) {
-          return { kind: 'local', entry: cur.vars.get(name) };
-        }
-        cur = cur.parent;
-      }
-      // Search parent scopes for upvalues
-      let p = parentCtx;
-      while (p) {
-        const found = p.findLocalByName(name);
-        if (found && found.symId !== null) {
-          const upIdx = resolveUpvalue(found.symId);
-          if (upIdx !== null) return { kind: 'upval', index: upIdx };
-        }
-        p = p.parentCtx;
-      }
-      return { kind: 'global', name };
-    }
-
-    function findLocalByName(name) {
-      let cur = activeScope;
-      while (cur) {
-        if (cur.vars.has(name)) return cur.vars.get(name);
-        cur = cur.parent;
-      }
-      return null;
-    }
-
-    const ctx = {
-      parentCtx,
-      findLocalBySymId,
-      findLocalByName,
-      resolveUpvalue,
-    };
-
-    // Initialize function scope & parameters
-    pushScope();
-    let paramIndex = 0;
-    if (fnInfo.isMethod) {
-      const r = allocReg();
-      const entry = bindLocal('self', fnInfo, r);
-      if (entry.boxed) emit('NEWBOX', r, r, 0);
-      paramIndex++;
-    }
-    for (const p of fnInfo.params) {
-      const r = allocReg();
-      const entry = bindLocal(p.name, p, r);
-      if (entry.boxed) emit('NEWBOX', r, r, 0);
-      paramIndex++;
-    }
-    const numParams = paramIndex;
-
-    /**
-     * Compile expression into destReg.
-     * retCount: 1 (default), 0 (discard), or -1 (open MULTIRES starting at destReg)
-     */
-    function compileExpr(expr, destReg, retCount = 1) {
-      const baseTemp = regTop;
-      switch (expr.type) {
-        case 'NilLiteral':
-          emit('LOADNIL', destReg, 1, 0);
-          break;
-
-        case 'BooleanLiteral':
-          emit('LOADBOOL', destReg, expr.value ? 1 : 0, 0);
-          break;
-
-        case 'NumberLiteral': {
-          const k = addNumConst(expr.value);
-          emit('LOADK', destReg, k, 0);
-          break;
-        }
-
-        case 'StringLiteral': {
-          const k = addBytesConst(expr.bytes);
-          emit('LOADK', destReg, k, 0);
-          break;
-        }
-
-        case 'VarargLiteral':
-          emit('VARARG', destReg, retCount, 0);
-          break;
-
-        case 'ParenExpression':
-          // In Lua/Luau, wrapping in (...) forces exact 1 result
-          compileExpr(expr.expression, destReg, 1);
-          break;
-
-        case 'Identifier': {
-          const resolved = lookupVar(expr.name);
-          if (resolved.kind === 'local') {
-            if (resolved.entry.boxed) {
-              emit('GETBOX', destReg, resolved.entry.reg, 0);
-            } else if (resolved.entry.reg !== destReg) {
-              emit('MOVE', destReg, resolved.entry.reg, 0);
-            }
-          } else if (resolved.kind === 'upval') {
-            emit('GETUPVAL', destReg, resolved.index, 0);
-          } else {
-            const k = addAsciiConst(resolved.name);
-            emit('GETGLOBAL', destReg, k, 0);
-          }
-          break;
-        }
-
-        case 'MemberExpression': {
-          const objReg = allocReg();
-          compileExpr(expr.base, objReg, 1);
-          const k = addAsciiConst(expr.property);
-          emit('GETFIELD', destReg, objReg, k);
-          freeTo(baseTemp);
-          break;
-        }
-
-        case 'IndexExpression': {
-          const objReg = allocReg();
-          compileExpr(expr.base, objReg, 1);
-          const idxReg = allocReg();
-          compileExpr(expr.index, idxReg, 1);
-          emit('GETTABLE', destReg, objReg, idxReg);
-          freeTo(baseTemp);
-          break;
-        }
-
-        case 'UnaryExpression': {
-          const argReg = allocReg();
-          compileExpr(expr.argument, argReg, 1);
-          const op = expr.operator === '-' ? 'UNM' : expr.operator === 'not' ? 'NOT' : 'LEN';
-          emit(op, destReg, argReg, 0);
-          freeTo(baseTemp);
-          break;
-        }
-
-        case 'BinaryExpression': {
-          if (expr.operator === 'and') {
-            compileExpr(expr.left, destReg, 1);
-            const jmp = emit('JMPF', destReg, 0, 0);
-            compileExpr(expr.right, destReg, 1);
-            patchJump(jmp, currentPc());
-            break;
-          }
-          if (expr.operator === 'or') {
-            compileExpr(expr.left, destReg, 1);
-            const jmp = emit('JMPT', destReg, 0, 0);
-            compileExpr(expr.right, destReg, 1);
-            patchJump(jmp, currentPc());
-            break;
-          }
-
-          let opName = BIN_OP_MAP[expr.operator];
-          let leftExpr = expr.left;
-          let rightExpr = expr.right;
-          if (!opName) {
-            // '>' -> '<' with swapped operands; '>=' -> '<=' with swapped operands
-            opName = expr.operator === '>' ? 'LT' : 'LE';
-            leftExpr = expr.right;
-            rightExpr = expr.left;
-          }
-
-          const lReg = allocReg();
-          compileExpr(leftExpr, lReg, 1);
-          const rReg = allocReg();
-          compileExpr(rightExpr, rReg, 1);
-          emit(opName, destReg, lReg, rReg);
-          freeTo(baseTemp);
-          break;
-        }
-
-        case 'CallExpression': {
-          // Ensure contiguous block [funcReg, funcReg+1, ..., funcReg+args.length]
-          const callBase = regTop;
-          const funcReg = allocReg();
-          compileExpr(expr.callee, funcReg, 1);
-          freeTo(funcReg + 1);
-
-          let hasVarargTail = false;
-          for (let i = 0; i < expr.args.length; i++) {
-            const argReg = allocReg();
-            const isLast = i === expr.args.length - 1;
-            if (isLast && isMultiResultExpr(expr.args[i])) {
-              compileExpr(expr.args[i], argReg, -1);
-              hasVarargTail = true;
-            } else {
-              compileExpr(expr.args[i], argReg, 1);
-              freeTo(argReg + 1);
-            }
-          }
-
-          const argCount = hasVarargTail ? -1 : expr.args.length;
-          emit('CALL', funcReg, argCount, retCount);
-          if (retCount === 1 && destReg !== funcReg) {
-            emit('MOVE', destReg, funcReg, 0);
-          }
-          freeTo(callBase);
-          break;
-        }
-
-        case 'MethodCallExpression': {
-          const callBase = regTop;
-          const funcReg = allocReg(); // R[funcReg] = method
-          const selfReg = allocReg(); // R[funcReg+1] = self
-          const objReg = allocReg();
-          compileExpr(expr.base, objReg, 1);
-          const k = addAsciiConst(expr.method);
-          emit('SELF', funcReg, objReg, k);
-          freeTo(selfReg + 1);
-
-          let hasVarargTail = false;
-          for (let i = 0; i < expr.args.length; i++) {
-            const argReg = allocReg();
-            const isLast = i === expr.args.length - 1;
-            if (isLast && isMultiResultExpr(expr.args[i])) {
-              compileExpr(expr.args[i], argReg, -1);
-              hasVarargTail = true;
-            } else {
-              compileExpr(expr.args[i], argReg, 1);
-              freeTo(argReg + 1);
-            }
-          }
-
-          const argCount = hasVarargTail ? -1 : expr.args.length + 1;
-          emit('CALL', funcReg, argCount, retCount);
-          if (retCount === 1 && destReg !== funcReg) {
-            emit('MOVE', destReg, funcReg, 0);
-          }
-          freeTo(callBase);
-          break;
-        }
-
-        case 'FunctionExpression': {
-          const childProto = compileProto(
-            {
-              params: expr.params,
-              isVararg: expr.isVararg,
-              isMethod: false,
-              body: expr.body,
-            },
-            ctx
-          );
-          protos.push(childProto);
-          emit('CLOSURE', destReg, protos.length, 0);
-          break;
-        }
-
-        case 'TableConstructor': {
-          const tblBase = regTop;
-          const tblReg = allocReg();
-          emit('NEWTABLE', tblReg, 0, 0);
-
-          let arrayIdx = 1;
-          let batchRegs = [];
-
-          const flushArrayBatch = (isOpenEnd = false) => {
-            if (batchRegs.length === 0) return;
-            const count = isOpenEnd ? -1 : batchRegs.length;
-            emit('SETLIST', tblReg, arrayIdx, count);
-            if (!isOpenEnd) arrayIdx += batchRegs.length;
-            batchRegs = [];
-            freeTo(tblReg + 1);
-          };
-
-          for (let i = 0; i < expr.fields.length; i++) {
-            const f = expr.fields[i];
-            if (f.type === 'TableValue') {
-              const slotReg = allocReg();
-              batchRegs.push(slotReg);
-              const isLastField = i === expr.fields.length - 1;
-              if (isLastField && isMultiResultExpr(f.value)) {
-                compileExpr(f.value, slotReg, -1);
-                flushArrayBatch(true);
-              } else {
-                compileExpr(f.value, slotReg, 1);
-                freeTo(slotReg + 1);
-                if (batchRegs.length >= 32) {
-                  flushArrayBatch(false);
-                }
-              }
-            } else {
-              flushArrayBatch(false);
-              if (f.type === 'TableNamedKey') {
-                const valReg = allocReg();
-                compileExpr(f.value, valReg, 1);
-                const k = addAsciiConst(f.key);
-                emit('SETFIELD', tblReg, k, valReg);
-                freeTo(tblReg + 1);
-              } else if (f.type === 'TableComputedKey') {
-                const keyReg = allocReg();
-                compileExpr(f.key, keyReg, 1);
-                const valReg = allocReg();
-                compileExpr(f.value, valReg, 1);
-                emit('SETTABLE', tblReg, keyReg, valReg);
-                freeTo(tblReg + 1);
-              }
-            }
-          }
-          flushArrayBatch(false);
-
-          if (destReg !== tblReg) {
-            emit('MOVE', destReg, tblReg, 0);
-          }
-          freeTo(tblBase);
-          break;
-        }
-
-        case 'IfExpression': {
-          const endJumps = [];
-          for (const branch of expr.branches) {
-            const condReg = allocReg();
-            compileExpr(branch.condition, condReg, 1);
-            const falseJmp = emit('JMPF', condReg, 0, 0);
-            freeTo(baseTemp);
-            compileExpr(branch.value, destReg, 1);
-            endJumps.push(emit('JMP', 0, 0, 0));
-            patchJump(falseJmp, currentPc());
-          }
-          compileExpr(expr.alternate, destReg, 1);
-          const endPc = currentPc();
-          for (const j of endJumps) patchJump(j, endPc);
-          break;
-        }
-
-        case 'InterpolatedString': {
-          const accReg = allocReg();
-          emit('LOADK', accReg, addBytesConst(expr.parts[0]), 0);
-          for (let i = 0; i < expr.expressions.length; i++) {
-            const valReg = allocReg();
-            compileExpr(expr.expressions[i], valReg, 1);
-            emit('TOSTR', valReg, valReg, 0);
-            emit('CONCAT', accReg, accReg, valReg);
-            freeTo(accReg + 1);
-
-            if (expr.parts[i + 1].length > 0) {
-              const partReg = allocReg();
-              emit('LOADK', partReg, addBytesConst(expr.parts[i + 1]), 0);
-              emit('CONCAT', accReg, accReg, partReg);
-              freeTo(accReg + 1);
-            }
-          }
-          if (destReg !== accReg) emit('MOVE', destReg, accReg, 0);
-          freeTo(baseTemp);
-          break;
-        }
-
-        default:
-          throw new Error(`Unsupported AST expression type: ${expr.type}`);
-      }
-    }
-
-    /**
-     * Evaluates a list of expressions into contiguous registers [startReg .. startReg + count - 1]
-     */
-    function compileExprListInto(exprs, startReg, expectedCount) {
-      if (expectedCount === 0) return;
-      if (exprs.length === 0) {
-        emit('LOADNIL', startReg, expectedCount, 0);
-        return;
-      }
-
-      const n = exprs.length;
-      for (let i = 0; i < n; i++) {
-        const targetReg = startReg + i;
-        if (i === n - 1) {
-          const needed = expectedCount - i;
-          if (needed <= 0) {
-            // Extra expression beyond target count: evaluate for side effects
-            const tmp = allocReg();
-            compileExpr(exprs[i], tmp, 0);
-            freeTo(tmp);
-          } else if (needed === 1) {
-            compileExpr(exprs[i], targetReg, 1);
-          } else if (isMultiResultExpr(exprs[i])) {
-            compileExpr(exprs[i], targetReg, needed);
-          } else {
-            compileExpr(exprs[i], targetReg, 1);
-            emit('LOADNIL', targetReg + 1, needed - 1, 0);
-          }
-        } else if (i < expectedCount) {
-          compileExpr(exprs[i], targetReg, 1);
-        } else {
-          const tmp = allocReg();
-          compileExpr(exprs[i], tmp, 0);
-          freeTo(tmp);
-        }
-      }
-    }
-
-    function compileBlock(stmts) {
-      for (const stmt of stmts) {
-        compileStmt(stmt);
-      }
-    }
-
-    function compileStmt(stmt) {
-      if (!stmt) return;
-      const stmtBase = regTop;
-
-      switch (stmt.type) {
-        case 'LocalStatement': {
-          const count = stmt.names.length;
-          const startReg = regTop;
-          for (let i = 0; i < count; i++) allocReg();
-
-          compileExprListInto(stmt.init, startReg, count);
-
-          for (let i = 0; i < count; i++) {
-            const r = startReg + i;
-            const entry = bindLocal(stmt.names[i].name, stmt.names[i], r);
-            if (entry.boxed) {
-              emit('NEWBOX', r, r, 0);
-            }
-          }
-          break;
-        }
-
-        case 'LocalFunctionStatement': {
-          const r = allocReg();
-          const entry = bindLocal(stmt.name.name, stmt.name, r);
-          if (entry.boxed) {
-            emit('NEWBOX', r, r, 0);
-          }
-          const childProto = compileProto(
-            {
-              params: stmt.params,
-              isVararg: stmt.isVararg,
-              isMethod: false,
-              body: stmt.body,
-            },
-            ctx
-          );
-          protos.push(childProto);
-          if (entry.boxed) {
-            const fnReg = allocReg();
-            emit('CLOSURE', fnReg, protos.length, 0);
-            emit('SETBOX', fnReg, r, 0);
-            freeTo(r + 1);
-          } else {
-            emit('CLOSURE', r, protos.length, 0);
-          }
-          break;
-        }
-
-        case 'FunctionStatement': {
-          const childProto = compileProto(
-            {
-              params: stmt.params,
-              isVararg: stmt.isVararg,
-              isMethod: stmt.isMethod,
-              body: stmt.body,
-            },
-            ctx
-          );
-          protos.push(childProto);
-          const fnReg = allocReg();
-          emit('CLOSURE', fnReg, protos.length, 0);
-
-          if (stmt.target.type === 'Identifier') {
-            const resolved = lookupVar(stmt.target.name);
-            if (resolved.kind === 'local') {
-              if (resolved.entry.boxed) emit('SETBOX', fnReg, resolved.entry.reg, 0);
-              else emit('MOVE', resolved.entry.reg, fnReg, 0);
-            } else if (resolved.kind === 'upval') {
-              emit('SETUPVAL', fnReg, resolved.index, 0);
-            } else {
-              emit('SETGLOBAL', fnReg, addAsciiConst(resolved.name), 0);
-            }
-          } else if (stmt.target.type === 'MemberExpression') {
-            const objReg = allocReg();
-            compileExpr(stmt.target.base, objReg, 1);
-            emit('SETFIELD', objReg, addAsciiConst(stmt.target.property), fnReg);
-          }
-          freeTo(stmtBase);
-          break;
-        }
-
-        case 'AssignmentStatement': {
-          // 1. Pre-evaluate all target base/index expressions
-          const preparedTargets = stmt.targets.map((t) => {
-            if (t.type === 'Identifier') {
-              return { kind: 'var', resolved: lookupVar(t.name) };
-            }
-            if (t.type === 'MemberExpression') {
-              const objReg = allocReg();
-              compileExpr(t.base, objReg, 1);
-              return { kind: 'field', objReg, keyConst: addAsciiConst(t.property) };
-            }
-            if (t.type === 'IndexExpression') {
-              const objReg = allocReg();
-              compileExpr(t.base, objReg, 1);
-              const idxReg = allocReg();
-              compileExpr(t.index, idxReg, 1);
-              return { kind: 'index', objReg, idxReg };
-            }
-            throw new Error(`Invalid assignment target: ${t.type}`);
-          });
-
-          // 2. Evaluate all RHS values into contiguous registers
-          const count = preparedTargets.length;
-          const rhsStart = regTop;
-          for (let i = 0; i < count; i++) allocReg();
-          compileExprListInto(stmt.values, rhsStart, count);
-
-          // 3. Assign RHS -> LHS
-          for (let i = 0; i < count; i++) {
-            const valReg = rhsStart + i;
-            const pt = preparedTargets[i];
-            if (pt.kind === 'var') {
-              const r = pt.resolved;
-              if (r.kind === 'local') {
-                if (r.entry.boxed) emit('SETBOX', valReg, r.entry.reg, 0);
-                else if (r.entry.reg !== valReg) emit('MOVE', r.entry.reg, valReg, 0);
-              } else if (r.kind === 'upval') {
-                emit('SETUPVAL', valReg, r.index, 0);
-              } else {
-                emit('SETGLOBAL', valReg, addAsciiConst(r.name), 0);
-              }
-            } else if (pt.kind === 'field') {
-              emit('SETFIELD', pt.objReg, pt.keyConst, valReg);
-            } else if (pt.kind === 'index') {
-              emit('SETTABLE', pt.objReg, pt.idxReg, valReg);
-            }
-          }
-          freeTo(stmtBase);
-          break;
-        }
-
-        case 'CompoundAssignmentStatement': {
-          const binOp = BIN_OP_MAP[COMPOUND_TO_BIN[stmt.operator]];
-          const t = stmt.target;
-          const curValReg = allocReg();
-          const rhsReg = allocReg();
-
-          if (t.type === 'Identifier') {
-            const r = lookupVar(t.name);
-            if (r.kind === 'local') {
-              if (r.entry.boxed) emit('GETBOX', curValReg, r.entry.reg, 0);
-              else emit('MOVE', curValReg, r.entry.reg, 0);
-            } else if (r.kind === 'upval') {
-              emit('GETUPVAL', curValReg, r.index, 0);
-            } else {
-              emit('GETGLOBAL', curValReg, addAsciiConst(r.name), 0);
-            }
-
-            compileExpr(stmt.value, rhsReg, 1);
-            emit(binOp, curValReg, curValReg, rhsReg);
-
-            if (r.kind === 'local') {
-              if (r.entry.boxed) emit('SETBOX', curValReg, r.entry.reg, 0);
-              else emit('MOVE', r.entry.reg, curValReg, 0);
-            } else if (r.kind === 'upval') {
-              emit('SETUPVAL', curValReg, r.index, 0);
-            } else {
-              emit('SETGLOBAL', curValReg, addAsciiConst(r.name), 0);
-            }
-          } else if (t.type === 'MemberExpression') {
-            const objReg = allocReg();
-            compileExpr(t.base, objReg, 1);
-            const k = addAsciiConst(t.property);
-            emit('GETFIELD', curValReg, objReg, k);
-            compileExpr(stmt.value, rhsReg, 1);
-            emit(binOp, curValReg, curValReg, rhsReg);
-            emit('SETFIELD', objReg, k, curValReg);
-          } else if (t.type === 'IndexExpression') {
-            const objReg = allocReg();
-            compileExpr(t.base, objReg, 1);
-            const idxReg = allocReg();
-            compileExpr(t.index, idxReg, 1);
-            emit('GETTABLE', curValReg, objReg, idxReg);
-            compileExpr(stmt.value, rhsReg, 1);
-            emit(binOp, curValReg, curValReg, rhsReg);
-            emit('SETTABLE', objReg, idxReg, curValReg);
-          }
-          freeTo(stmtBase);
-          break;
-        }
-
-        case 'CallStatement':
-          compileExpr(stmt.expression, stmtBase, 0);
-          freeTo(stmtBase);
-          break;
-
-        case 'DoStatement':
-          pushScope();
-          compileBlock(stmt.body);
-          popScope();
-          break;
-
-        case 'IfStatement': {
-          const endJumps = [];
-          for (const branch of stmt.branches) {
-            const condReg = allocReg();
-            compileExpr(branch.condition, condReg, 1);
-            const falseJmp = emit('JMPF', condReg, 0, 0);
-            freeTo(stmtBase);
-
-            pushScope();
-            compileBlock(branch.body);
-            popScope();
-
-            endJumps.push(emit('JMP', 0, 0, 0));
-            patchJump(falseJmp, currentPc());
-          }
-          if (stmt.alternate) {
-            pushScope();
-            compileBlock(stmt.alternate);
-            popScope();
-          }
-          const endPc = currentPc();
-          for (const j of endJumps) patchJump(j, endPc);
-          break;
-        }
-
-        case 'WhileStatement': {
-          const loopCtx = { breakJumps: [], continueJumps: [] };
-          loopStack.push(loopCtx);
-
-          const condPc = currentPc();
-          const condReg = allocReg();
-          compileExpr(stmt.condition, condReg, 1);
-          const exitJmp = emit('JMPF', condReg, 0, 0);
-          freeTo(stmtBase);
-
-          pushScope();
-          compileBlock(stmt.body);
-          popScope();
-
-          emit('JMP', 0, condPc, 0);
-          const endPc = currentPc();
-
-          patchJump(exitJmp, endPc);
-          for (const j of loopCtx.breakJumps) patchJump(j, endPc);
-          for (const j of loopCtx.continueJumps) patchJump(j, condPc);
-          loopStack.pop();
-          break;
-        }
-
-        case 'RepeatStatement': {
-          const loopCtx = { breakJumps: [], continueJumps: [] };
-          loopStack.push(loopCtx);
-
-          const startPc = currentPc();
-          pushScope();
-          compileBlock(stmt.body);
-
-          const condPc = currentPc();
-          const condReg = allocReg();
-          compileExpr(stmt.condition, condReg, 1);
-          emit('JMPF', condReg, startPc, 0);
-          popScope();
-
-          const endPc = currentPc();
-          for (const j of loopCtx.breakJumps) patchJump(j, endPc);
-          for (const j of loopCtx.continueJumps) patchJump(j, condPc);
-          loopStack.pop();
-          break;
-        }
-
-        case 'ForNumericStatement': {
-          pushScope();
-          const idxReg = allocReg();   // internal counter
-          const limitReg = allocReg(); // limit
-          const stepReg = allocReg();  // step
-          const userReg = allocReg();  // user-visible loop variable
-
-          compileExpr(stmt.init, idxReg, 1);
-          compileExpr(stmt.limit, limitReg, 1);
-          if (stmt.step) {
-            compileExpr(stmt.step, stepReg, 1);
-          } else {
-            emit('LOADK', stepReg, addNumConst(1), 0);
-          }
-
-          const prepPc = emit('FORPREP', idxReg, 0, 0);
-          const bodyPc = currentPc();
-
-          // Bind user loop variable (boxed per-iteration if captured!)
-          const entry = bindLocal(stmt.variable.name, stmt.variable, userReg);
-          if (entry.boxed) {
-            emit('NEWBOX', userReg, idxReg, 0);
-          } else {
-            emit('MOVE', userReg, idxReg, 0);
-          }
-
-          const loopCtx = { breakJumps: [], continueJumps: [] };
-          loopStack.push(loopCtx);
-          compileBlock(stmt.body);
-          loopStack.pop();
-
-          const stepPc = currentPc();
-          patchJump(prepPc, stepPc);
-          emit('FORLOOP', idxReg, bodyPc, 0);
-
-          const endPc = currentPc();
-          for (const j of loopCtx.breakJumps) patchJump(j, endPc);
-          for (const j of loopCtx.continueJumps) patchJump(j, stepPc);
-          popScope();
-          break;
-        }
-
-        case 'ForGenericStatement': {
-          pushScope();
-          const iterReg = allocReg();  // iterator function (or table in Luau generalized iteration)
-          const stateReg = allocReg(); // state
-          const ctrlReg = allocReg();  // control variable
-
-          compileExprListInto(stmt.iterators, iterReg, 3);
-          const prepPc = emit('FORGPREP', iterReg, 0, 0);
-          const bodyPc = currentPc();
-
-          const varCount = stmt.variables.length;
-          const varStartReg = regTop;
-          for (let i = 0; i < varCount; i++) {
-            const r = allocReg();
-            const entry = bindLocal(stmt.variables[i].name, stmt.variables[i], r);
-            if (entry.boxed) {
-              emit('NEWBOX', r, r, 0);
-            }
-          }
-
-          const loopCtx = { breakJumps: [], continueJumps: [] };
-          loopStack.push(loopCtx);
-          compileBlock(stmt.body);
-          loopStack.pop();
-
-          const loopPc = currentPc();
-          patchJump(prepPc, loopPc);
-          // C = varCount, next instruction word holds bodyPc via JMP
-          emit('FORGLOOP', iterReg, bodyPc, varCount);
-
-          const endPc = currentPc();
-          for (const j of loopCtx.breakJumps) patchJump(j, endPc);
-          for (const j of loopCtx.continueJumps) patchJump(j, loopPc);
-          popScope();
-          break;
-        }
-
-        case 'BreakStatement': {
-          const curLoop = loopStack[loopStack.length - 1];
-          if (!curLoop) throw new Error('break statement outside loop');
-          curLoop.breakJumps.push(emit('JMP', 0, 0, 0));
-          break;
-        }
-
-        case 'ContinueStatement': {
-          const curLoop = loopStack[loopStack.length - 1];
-          if (!curLoop) throw new Error('continue statement outside loop');
-          curLoop.continueJumps.push(emit('JMP', 0, 0, 0));
-          break;
-        }
-
-        case 'ReturnStatement': {
-          const n = stmt.values.length;
-          if (n === 0) {
-            emit('RETURN', 1, 0, 0);
-          } else {
-            const retStart = regTop;
-            for (let i = 0; i < n; i++) allocReg();
-            let hasOpenTail = false;
-            for (let i = 0; i < n; i++) {
-              if (i === n - 1 && isMultiResultExpr(stmt.values[i])) {
-                compileExpr(stmt.values[i], retStart + i, -1);
-                hasOpenTail = true;
-              } else {
-                compileExpr(stmt.values[i], retStart + i, 1);
-              }
-            }
-            emit('RETURN', retStart, hasOpenTail ? -1 : n, 0);
-            freeTo(stmtBase);
-          }
-          break;
-        }
-
-        default:
-          throw new Error(`Unsupported AST statement type: ${stmt.type}`);
-      }
-    }
-
-    compileBlock(fnInfo.body);
-    emit('RETURN', 1, 0, 0);
-    popScope();
+    const mid = Math.floor(slice.length / 2);
+    const pivot = slice[mid].code;
+    const left = buildDispatchTree(slice.slice(0, mid));
+    const right = buildDispatchTree(slice.slice(mid));
+    return `if opcode < ${pivot} then ${left} else ${right} end`;
+  }
+
+  const dispatchCode = buildDispatchTree(handlers);
+
+  const PAYLOAD_TOKEN = '__LUAUSHIELD_PAYLOAD_TOKEN__';
+  const ALPHA_TOKEN = '__LUAUSHIELD_ALPHA_TOKEN__';
+
+  const vmSource = `
+return (function(...)
+  local ${v.bxor} = bit32.bxor
+  local ${v.band} = bit32.band
+  local ${v.rshift} = bit32.rshift
+  local ${v.lshift} = bit32.lshift
+  local ${v.schar} = string.char
+  local ${v.sbyte} = string.byte
+  local ${v.tunpack} = table.unpack or unpack
+  local ${v.tpack} = table.pack
+  local ${v.tcreate} = table.create
+  local ${v.tclear} = table.clear
+  local ${v.tconcat} = table.concat
+  local ${v.mfloor} = math.floor
+  local ${v.mldexp} = math.ldexp
+  local ${v.env} = (getfenv and getfenv(1)) or _ENV
+
+  local ${v.payload} = "${PAYLOAD_TOKEN}"
+  local ${v.b64Alpha} = "${ALPHA_TOKEN}"
+  local ${v.b64Map} = {}
+  for i = 1, 64 do
+    ${v.b64Map}[${v.sbyte}(${v.b64Alpha}, i)] = i - 1
+  end
+
+  local function ${v.decodeB64}(str)
+    local len = #str
+    local out = ${v.tcreate}(${v.mfloor}(len * 3 / 4))
+    local n = 0
+    local i = 1
+    while i <= len do
+      local c1 = ${v.b64Map}[${v.sbyte}(str, i)] or 0
+      local c2 = ${v.b64Map}[${v.sbyte}(str, i + 1)] or 0
+      local b3 = ${v.sbyte}(str, i + 2)
+      local b4 = ${v.sbyte}(str, i + 3)
+      local c3 = ${v.b64Map}[b3] or 0
+      local c4 = ${v.b64Map}[b4] or 0
+      local triple = ${v.lshift}(c1, 18) + ${v.lshift}(c2, 12) + ${v.lshift}(c3, 6) + c4
+      n = n + 1
+      out[n] = ${v.band}(${v.rshift}(triple, 16), 255)
+      if b3 ~= 61 then
+        n = n + 1
+        out[n] = ${v.band}(${v.rshift}(triple, 8), 255)
+      end
+      if b4 ~= 61 then
+        n = n + 1
+        out[n] = ${v.band}(triple, 255)
+      end
+      i = i + 4
+    end
+    return out, n
+  end
+
+  local ${v.bytes}, rawLen = ${v.decodeB64}(${v.payload})
+  local ${v.state} = ${buildLayout.seed}
+  local ${v.xorKey} = ${buildLayout.xorKey}
+  local ${v.dispMask} = ${buildLayout.dispatchMask}
+
+  for i = 1, rawLen do
+    ${v.state} = (${v.state} * 1664525 + 1013904223) % 4294967296
+    local kb = ${v.bxor}(${v.bxor}(${v.rshift}(${v.state}, 16), ${v.xorKey}), (i - 1) % 256)
+    ${v.bytes}[i] = ${v.bxor}(${v.bytes}[i], kb)
+  end
+
+  local ${v.pos} = 1
+  local function ${v.readByte}()
+    local b = ${v.bytes}[${v.pos}]
+    ${v.pos} = ${v.pos} + 1
+    return b
+  end
+
+  local function ${v.readVarUint}()
+    local res = 0
+    local shift = 0
+    while true do
+      local b = ${v.readByte}()
+      res = res + ${v.lshift}(${v.band}(b, 127), shift)
+      if ${v.band}(b, 128) == 0 then break end
+      shift = shift + 7
+    end
+    return res
+  end
+
+  local function ${v.readVarInt}()
+    local u = ${v.readVarUint}()
+    local half = ${v.rshift}(u, 1)
+    if ${v.band}(u, 1) == 1 then
+      return -half - 1
+    end
+    return half
+  end
+
+  local function ${v.readF64}()
+    local b1, b2, b3, b4 = ${v.readByte}(), ${v.readByte}(), ${v.readByte}(), ${v.readByte}()
+    local b5, b6, b7, b8 = ${v.readByte}(), ${v.readByte}(), ${v.readByte}(), ${v.readByte}()
+    local sign = (${v.band}(b8, 128) ~= 0) and -1 or 1
+    local exp = ${v.lshift}(${v.band}(b8, 127), 4) + ${v.rshift}(b7, 4)
+    local mant = (${v.band}(b7, 15) * 281474976710656)
+      + (b6 * 1099511627776)
+      + (b5 * 4294967296)
+      + (b4 * 16777216)
+      + (b3 * 65536)
+      + (b2 * 256)
+      + b1
+    if exp == 0 then
+      if mant == 0 then return sign * 0.0 end
+      return sign * ${v.mldexp}(mant / 4503599627370496, -1022)
+    elseif exp == 2047 then
+      if mant == 0 then return sign * math.huge end
+      return 0 / 0
+    end
+    return sign * ${v.mldexp}(1 + mant / 4503599627370496, exp - 1023)
+  end
+
+  local function ${v.readProto}()
+    local numParams = ${v.readVarUint}()
+    local isVararg = (${v.readByte}() == 1)
+    local maxReg = ${v.readVarUint}()
+
+    local constCount = ${v.readVarUint}()
+    local K = ${v.tcreate}(constCount)
+    for i = 1, constCount do
+      local tag = ${v.readByte}()
+      if tag == 0 then
+        K[i] = nil
+      elseif tag == 1 then
+        K[i] = true
+      elseif tag == 2 then
+        K[i] = false
+      elseif tag == 3 then
+        K[i] = ${v.readF64}()
+      elseif tag == 4 then
+        local slen = ${v.readVarUint}()
+        if slen == 0 then
+          K[i] = ""
+        else
+          local parts = {}
+          local rem = slen
+          while rem > 0 do
+            local chunk = rem > 256 and 256 or rem
+            local buf = ${v.tcreate}(chunk)
+            for j = 1, chunk do buf[j] = ${v.readByte}() end
+            parts[#parts + 1] = ${v.schar}(${v.tunpack}(buf, 1, chunk))
+            rem = rem - chunk
+          end
+          K[i] = ${v.tconcat}(parts)
+        end
+      end
+    end
+
+    local codeCount = ${v.readVarUint}()
+    local cOp = ${v.tcreate}(codeCount)
+    local cA = ${v.tcreate}(codeCount)
+    local cB = ${v.tcreate}(codeCount)
+    local cC = ${v.tcreate}(codeCount)
+    for i = 1, codeCount do
+      cOp[i] = ${v.bxor}(${v.readByte}(), ${v.dispMask})
+      cA[i] = ${v.readVarInt}()
+      cB[i] = ${v.readVarInt}()
+      cC[i] = ${v.readVarInt}()
+    end
+
+    local uvCount = ${v.readVarUint}()
+    local uv = ${v.tcreate}(uvCount)
+    for i = 1, uvCount do
+      uv[i] = { ${v.readByte}(), ${v.readVarUint}() }
+    end
+
+    local protoCount = ${v.readVarUint}()
+    local protos = ${v.tcreate}(protoCount)
+    for i = 1, protoCount do
+      protos[i] = ${v.readProto}()
+    end
 
     return {
-      numParams,
-      isVararg: Boolean(fnInfo.isVararg),
-      maxReg,
-      consts,
-      code,
-      upvalues,
-      protos,
-    };
+      numParams = numParams,
+      isVararg = isVararg,
+      maxReg = maxReg,
+      K = K,
+      cOp = cOp,
+      cA = cA,
+      cB = cB,
+      cC = cC,
+      uv = uv,
+      protos = protos,
+    }
+  end
+
+  local function ${v.wrapProto}(proto, upvals)
+    local K = proto.K
+    local cOp = proto.cOp
+    local cA = proto.cA
+    local cB = proto.cB
+    local cC = proto.cC
+    local protos = proto.protos
+    local numParams = proto.numParams
+    local isVararg = proto.isVararg
+    local maxReg = proto.maxReg
+
+    return function(...)
+      local R = proto._p
+      if R then
+        proto._p = nil
+      else
+        R = ${v.tcreate}(maxReg + 16)
+      end
+
+      local varargs
+      local varargCount = 0
+      if not isVararg then
+        if numParams == 1 then
+          R[1] = ...
+        elseif numParams == 2 then
+          R[1], R[2] = ...
+        elseif numParams == 3 then
+          R[1], R[2], R[3] = ...
+        elseif numParams == 4 then
+          R[1], R[2], R[3], R[4] = ...
+        elseif numParams > 4 then
+          local args = ${v.tpack}(...)
+          for i = 1, numParams do R[i] = args[i] end
+        end
+      else
+        local args = ${v.tpack}(...)
+        for i = 1, numParams do R[i] = args[i] end
+        varargCount = args.n - numParams
+        if varargCount < 0 then varargCount = 0 end
+        varargs = ${v.tcreate}(varargCount)
+        for i = 1, varargCount do
+          varargs[i] = args[numParams + i]
+        end
+      end
+
+      local pc = 1
+      local top = maxReg
+      while true do
+        local opcode = cOp[pc]
+        local A = cA[pc]
+        local B = cB[pc]
+        local C = cC[pc]
+        pc = pc + 1
+        ${dispatchCode}
+      end
+    end
+  end
+
+  local ${v.mainProto} = ${v.readProto}()
+  return ${v.wrapProto}(${v.mainProto}, nil)(...)
+end)(...)
+`.trim();
+
+  let output = vmSource;
+  if (options.minify !== false) {
+    output = output
+      .replace(/--[^\n]*/g, '')
+      .replace(/\s+/g, ' ')
+      .replace(/\s*([=+\-*/%^#<>~(){}\[\],;:])\s*/g, '$1')
+      .replace(/\b(local|function|return|if|then|else|elseif|end|while|do|for|in|break|and|or|not)\b/g, ' $1 ')
+      .replace(/\s+/g, ' ')
+      .trim();
   }
 
-  const mainProto = compileProto(
-    {
-      params: [],
-      isVararg: true,
-      isMethod: false,
-      body: chunk.body,
-    },
-    null
-  );
-
-  return { mainProto, stats };
+  // Inject Base64 payload & alphabet AFTER minification so regex never corrupts them
+  return output
+    .replace(PAYLOAD_TOKEN, () => encryptedB64)
+    .replace(ALPHA_TOKEN, () => 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/');
 }
