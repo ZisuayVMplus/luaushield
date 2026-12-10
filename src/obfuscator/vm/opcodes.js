@@ -24,6 +24,8 @@ export const SUPER_OP_NAMES = Object.freeze([
   'FUSE_NEWT_SETFK',
   'FUSE_LOADN2',
   'FUSE_GETF_CALL1',
+  'FUSE_LOADK_SETF',
+  'FUSE_GETF_GETT',
 ]);
 
 export const OP_NAMES = [
@@ -100,7 +102,7 @@ export const OP_NAMES = [
   'FORLOOP',
   'FORGPREP',
   'FORGLOOP',
-  // Direct Roblox/Luau builtin loaders (hides global names from constant pool)
+  // Direct Roblox/Luau builtin loaders (hides global names from String Vault)
   'LOAD_GAME',
   'LOAD_WS',
   'LOAD_INST',
@@ -111,16 +113,14 @@ export const OP_NAMES = [
   'LOAD_MATH',
   'LOAD_BIT32',
   'LOAD_TBL',
-  // Self-modifying bytecode, indirect jumps, dynamic key stepping & multi-VM bank switching
+  // Super-Flow state machine, dual-key stepping & self-modifying bytecode
   'NOP',
   'KEY_STEP',
   'DECRYPT_BLK',
   'UNPACK_INST',
-  'VM_SWITCH',
-  'LOAD_PC_VK',
-  'JMP_REG',
+  'FLOW_GO',
   'VK_OPAQUE',
-  // Fused superinstructions (2 instructions executed in 1 dispatch)
+  // Fused superinstructions (12 pairs executed in 1 dispatch)
   'FUSE_LOADK2',
   'FUSE_MOVE2',
   'FUSE_GETF2',
@@ -131,18 +131,20 @@ export const OP_NAMES = [
   'FUSE_NEWT_SETFK',
   'FUSE_LOADN2',
   'FUSE_GETF_CALL1',
+  'FUSE_LOADK_SETF',
+  'FUSE_GETF_GETT',
 ];
 
 const POLY_OPS_NORMAL = [
-  'LOADK', 'LOADN_VK', 'MOVE', 'CALL', 'JMP', 'GETGFIELD', 'SETFIELDK', 'UNPACK_INST',
+  'LOADK', 'LOADN_VK', 'MOVE', 'CALL', 'GETGFIELD', 'SETFIELDK', 'UNPACK_INST', 'FLOW_GO',
 ];
 
 const POLY_OPS_HEAVY = [
   'LOADK', 'LOADN_VK', 'MOVE', 'GETGLOBAL', 'GETFIELD', 'SETFIELD',
   'SELF', 'GETGFIELD', 'GETGSELF', 'SETFIELDK', 'CALLG1',
   'ADD', 'SUB', 'MUL', 'ADDK', 'MULK',
-  'JMP', 'JMPF', 'CALL', 'RETURN',
-  'DECRYPT_BLK', 'UNPACK_INST', 'LOAD_PC_VK', 'JMP_REG',
+  'JMPF', 'JMPT', 'CALL', 'RETURN',
+  'DECRYPT_BLK', 'UNPACK_INST', 'FLOW_GO', 'VK_OPAQUE',
 ];
 
 const POLY_OPS_MAX = [
@@ -150,9 +152,9 @@ const POLY_OPS_MAX = [
   'GETFIELD', 'SETFIELD', 'GETTABLE', 'SETTABLE', 'NEWTABLE',
   'SELF', 'GETGFIELD', 'GETGSELF', 'SETFIELDK', 'CALLG1',
   'ADD', 'SUB', 'MUL', 'DIV', 'MOD', 'ADDK', 'SUBK', 'MULK',
-  'CONCAT', 'EQ', 'NEQ', 'LT', 'LE', 'JMP', 'JMPF', 'JMPT',
+  'CONCAT', 'EQ', 'NEQ', 'LT', 'LE', 'JMPF', 'JMPT',
   'EQKJMPF', 'NEQKJMPF', 'CALL', 'CALL1', 'CALLUV1', 'RETURN',
-  'DECRYPT_BLK', 'UNPACK_INST', 'VM_SWITCH', 'LOAD_PC_VK', 'JMP_REG',
+  'DECRYPT_BLK', 'UNPACK_INST', 'FLOW_GO', 'VK_OPAQUE',
 ];
 
 export const VM_DENSITY_PROFILES = Object.freeze({
@@ -162,7 +164,7 @@ export const VM_DENSITY_PROFILES = Object.freeze({
     polyOps: POLY_OPS_NORMAL,
     polyVariants: 2,
     hotLoopPolyLimit: 1,
-    decoyOpCount: 8,
+    decoyOpCount: 10,
     preFakeProtos: [1, 2],
     postFakeProtos: [1, 1],
     fakeProtoMaxDepth: 0,
@@ -178,33 +180,33 @@ export const VM_DENSITY_PROFILES = Object.freeze({
     childExtraConsts: [2, 4],
     payloadTargetChunks: 24,
     decoyPayloadChunks: 4,
-    decoyCffStates: 3,
+    decoyCffStates: 4,
+    jtDecoyCount: 8,
     shuffleBlocks: true,
     enableBlockEncrypt: true,
-    minBlockEncryptLen: 3,
+    minBlockEncryptLen: 2,
     enableInstUnpack: true,
-    instUnpackChance: 25,
-    enableIndirectJumps: true,
-    indirectJumpChance: 55,
+    instUnpackChance: 30,
     enableVkNum: true,
-    keyStepCount: 1,
+    enableStringSlice: true,
+    maxSlicedStrings: 35,
+    keyStepCount: 2,
     enableSuperinst: true,
     enableMacroCompress: true,
-    compoundNumbers: false,
   }),
   heavy: Object.freeze({
     id: 'heavy',
-    vmBanks: 2,
+    vmBanks: 3,
     polyOps: POLY_OPS_HEAVY,
     polyVariants: 2,
     hotLoopPolyLimit: 1,
-    decoyOpCount: 16,
+    decoyOpCount: 18,
     preFakeProtos: [2, 3],
     postFakeProtos: [1, 2],
     fakeProtoMaxDepth: 1,
     fakeProtoInstRange: [16, 30],
     fakeProtoConstRange: [8, 16],
-    childFakeProtoChance: 15,
+    childFakeProtoChance: 20,
     maxOpaqueBlocks: 6,
     opaqueJunkRange: [10, 18],
     rootDeadTailRange: [26, 40],
@@ -214,27 +216,27 @@ export const VM_DENSITY_PROFILES = Object.freeze({
     childExtraConsts: [4, 8],
     payloadTargetChunks: 40,
     decoyPayloadChunks: 8,
-    decoyCffStates: 5,
+    decoyCffStates: 6,
+    jtDecoyCount: 16,
     shuffleBlocks: true,
     enableBlockEncrypt: true,
     minBlockEncryptLen: 2,
     enableInstUnpack: true,
-    instUnpackChance: 40,
-    enableIndirectJumps: true,
-    indirectJumpChance: 80,
+    instUnpackChance: 45,
     enableVkNum: true,
+    enableStringSlice: true,
+    maxSlicedStrings: 65,
     keyStepCount: 2,
     enableSuperinst: true,
     enableMacroCompress: true,
-    compoundNumbers: false,
   }),
   max: Object.freeze({
     id: 'max',
-    vmBanks: 3,
+    vmBanks: 4,
     polyOps: POLY_OPS_MAX,
     polyVariants: 2,
     hotLoopPolyLimit: 2,
-    decoyOpCount: 24,
+    decoyOpCount: 28,
     preFakeProtos: [4, 6],
     postFakeProtos: [3, 4],
     fakeProtoMaxDepth: 2,
@@ -250,19 +252,19 @@ export const VM_DENSITY_PROFILES = Object.freeze({
     childExtraConsts: [10, 16],
     payloadTargetChunks: 68,
     decoyPayloadChunks: 16,
-    decoyCffStates: 7,
+    decoyCffStates: 8,
+    jtDecoyCount: 28,
     shuffleBlocks: true,
     enableBlockEncrypt: true,
     minBlockEncryptLen: 2,
     enableInstUnpack: true,
-    instUnpackChance: 55,
-    enableIndirectJumps: true,
-    indirectJumpChance: 95,
+    instUnpackChance: 60,
     enableVkNum: true,
+    enableStringSlice: true,
+    maxSlicedStrings: 110,
     keyStepCount: 3,
     enableSuperinst: true,
     enableMacroCompress: true,
-    compoundNumbers: true,
   }),
 });
 
@@ -403,7 +405,7 @@ export function createBuildLayout(rawDensity = 'heavy') {
   const profile = VM_DENSITY_PROFILES[density];
   const polySet = new Set(profile.polyOps);
 
-  // Bank state IDs strictly < 1024 (fits 10-bit vk mask cleanly)
+  // Bank state IDs strictly < 1024 (10-bit field inside encrypted JT entries)
   const bankStateIds = [];
   while (bankStateIds.length < profile.vmBanks) {
     const cand = crypto.randomInt(107, 983);
@@ -412,6 +414,7 @@ export function createBuildLayout(rawDensity = 'heavy') {
 
   const vmBanks = bankStateIds.map((stId, idx) => buildVmBank(idx, stId, profile, polySet));
 
+  // Assign each VM bank a distinct opcode column across [c0, c1, c2, c3]
   const opCols = shuffleArray([0, 1, 2, 3]);
   vmBanks.forEach((bank, idx) => {
     const opCol = opCols[idx % 4];
@@ -435,14 +438,18 @@ export function createBuildLayout(rawDensity = 'heavy') {
   };
 
   const headerOrder = shuffleArray(['numParams', 'isVararg', 'maxReg', 'protoKey', 'entryVm']);
-  const sectionOrder = shuffleArray(['consts', 'code', 'upvalues', 'protos']);
+  const sectionOrder = shuffleArray(['consts', 'code', 'upvalues', 'protos', 'jt']);
 
   const slotNames = [
     'numParams',
     'isVararg',
     'maxReg',
     'K',
-    'KS',
+    'SB',
+    'sOff',
+    'sLen',
+    'sSalt',
+    'JT',
     'c0',
     'c1',
     'c2',
@@ -458,10 +465,12 @@ export function createBuildLayout(rawDensity = 'heavy') {
     protoSlots[n] = slotIndices[i];
   });
 
-  // Safe 53-bit integer LCG for Fisher-Yates S-Box
+  // Safe 53-bit integer LCG for Payload S-Box & dedicated String Vault S-Box
   const sboxSeed = crypto.randomInt(100000, 0x7fffffff);
   const sboxMul = 4 * crypto.randomInt(25000, 240000) + 1;
   const sboxInc = 2 * crypto.randomInt(5000, 490000) + 1;
+  const strSboxMul = 4 * crypto.randomInt(25000, 240000) + 1;
+  const strSboxInc = 2 * crypto.randomInt(5000, 490000) + 1;
 
   // 32-bit ARX + FNV-1a Integrity Mixer (arxMul <= 2^19 guarantees exact 53-bit double multiply)
   const arxSeed = crypto.randomInt(0x1000000, 0x7fffffff);
@@ -472,12 +481,18 @@ export function createBuildLayout(rawDensity = 'heavy') {
   const arxFinalWord = crypto.randomInt(0x100000, 0x7fffffff);
   const arxFallback = crypto.randomInt(0x100000, 0x7fffffff);
 
-  // 29-bit Execution-Path Dynamic Key (vk) parameters (exact 53-bit Luau double)
+  // Dual 29-bit Execution-Path Dynamic Keys (vk1 = proto key, vk2 = per-block rolling key)
   const vKey = crypto.randomInt(0x100000, 0x1fffffff);
   const vkInitMul = 2 * crypto.randomInt(32768, 524280) + 1;
   const vkStepMul = 2 * crypto.randomInt(32768, 524280) + 1;
   const vkStepAdd = crypto.randomInt(0x10000, 0x1fffffff);
   const vkStepShift = crypto.randomInt(7, 17);
+
+  const vKey2 = crypto.randomInt(0x100000, 0x1fffffff);
+  const vk2InitMul = 2 * crypto.randomInt(32768, 524280) + 1;
+  const vk2StepMul = 2 * crypto.randomInt(32768, 524280) + 1;
+  const vk2StepAdd = crypto.randomInt(0x10000, 0x1fffffff);
+  const vk2StepShift = crypto.randomInt(7, 17);
 
   const hookA = crypto.randomInt(1000, 65000);
   const hookB = crypto.randomInt(1000, 65000);
@@ -505,6 +520,8 @@ export function createBuildLayout(rawDensity = 'heavy') {
     sboxSeed,
     sboxMul,
     sboxInc,
+    strSboxMul,
+    strSboxInc,
     arxSeed,
     arxMul,
     arxAdd,
@@ -518,6 +535,12 @@ export function createBuildLayout(rawDensity = 'heavy') {
     vkStepMul,
     vkStepAdd,
     vkStepShift,
+    vKey2,
+    storedVKey2: 0,
+    vk2InitMul,
+    vk2StepMul,
+    vk2StepAdd,
+    vk2StepShift,
     hookA,
     hookB,
     hookExp: hookA ^ hookB,
