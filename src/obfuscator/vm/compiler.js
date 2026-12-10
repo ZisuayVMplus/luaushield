@@ -97,9 +97,17 @@ const JUMP_OPS = new Set([
   'FORLOOP',
   'FORGPREP',
   'FORGLOOP',
+  'VK_OPAQUE',
 ]);
 
-const UNCONDITIONAL_END_OPS = new Set(['JMP', 'RETURN', 'FORPREP', 'FORGPREP', 'VM_SWITCH']);
+const UNCONDITIONAL_END_OPS = new Set([
+  'JMP',
+  'RETURN',
+  'FORPREP',
+  'FORGPREP',
+  'VM_SWITCH',
+  'JMP_REG',
+]);
 
 const FUSION_PAIRS = new Map([
   ['LOADK|LOADK', 'FUSE_LOADK2'],
@@ -108,6 +116,21 @@ const FUSION_PAIRS = new Map([
   ['GETGFIELD|GETFIELD', 'FUSE_GETGF_GETF'],
   ['SETFIELDK|SETFIELDK', 'FUSE_SETFK2'],
   ['GETFIELD|SETFIELD', 'FUSE_GETF_SETF'],
+  ['GETFIELD|SELF', 'FUSE_GETF_SELF'],
+  ['NEWTABLE|SETFIELDK', 'FUSE_NEWT_SETFK'],
+  ['LOADN_VK|LOADN_VK', 'FUSE_LOADN2'],
+  ['GETFIELD|CALL1', 'FUSE_GETF_CALL1'],
+]);
+
+const NO_UNPACK_OPS = new Set([
+  'NOP',
+  'KEY_STEP',
+  'DECRYPT_BLK',
+  'UNPACK_INST',
+  'VM_SWITCH',
+  'LOADN_VK',
+  'LOAD_PC_VK',
+  'FUSE_LOADN2',
 ]);
 
 const DECOY_STRINGS = [
@@ -373,10 +396,6 @@ function isMultiResultExpr(expr) {
   );
 }
 
-/**
- * Fuses adjacent compatible instruction pairs inside a single basic block into
- * 2-slot superinstructions (head + FUSED_TAIL).
- */
 function fuseBlockSuperinstructions(insts) {
   if (insts.length < 2) return insts;
   const out = [];
@@ -420,10 +439,20 @@ function fuseBlockSuperinstructions(insts) {
 
 /**
  * Splits linear IR into basic blocks, fuses superinstructions, assigns VM banks,
- * shuffles blocks, inserts VM_SWITCH trampolines, wraps blocks with DECRYPT_BLK,
- * and picks per-bank polymorphic opcode slots.
+ * shuffles blocks, converts unconditional jumps into vk-masked indirect jumps
+ * (LOAD_PC_VK + JMP_REG) or vk-masked VM_SWITCH, wraps blocks with DECRYPT_BLK,
+ * tags eligible instructions for single-instruction self-unpacking, and assigns
+ * per-bank polymorphic opcode slots.
  */
-function transformBlocks(rawCode, buildLayout, stats, postPrologueVk, prologueLen, deadTailStartPc) {
+function transformBlocks(
+  rawCode,
+  buildLayout,
+  stats,
+  postPrologueVk,
+  prologueLen,
+  deadTailStartPc,
+  jmpReg,
+) {
   const { vmBanks, profile } = buildLayout;
   const n = rawCode.length;
 
@@ -466,6 +495,10 @@ function transformBlocks(rawCode, buildLayout, stats, postPrologueVk, prologueLe
     const isPrologue = prologueLen > 0 && startPc === 1;
     const isDeadTail = deadTailStartPc !== null && startPc >= deadTailStartPc;
 
+    if (isPrologue) {
+      for (const inst of insts) inst.noUnpack = true;
+    }
+
     if (profile.enableSuperinst && !isPrologue) {
       insts = fuseBlockSuperinstructions(insts);
     }
@@ -492,7 +525,7 @@ function transformBlocks(rawCode, buildLayout, stats, postPrologueVk, prologueLe
     });
   }
 
-  // Assign VM banks per block (keep contiguous hot loops in a single random bank for speed)
+  // Assign VM banks per block (keep contiguous hot loops in a single random bank)
   if (vmBanks.length > 1) {
     let activeLoopBank = -1;
     for (const blk of blocks) {
@@ -517,7 +550,7 @@ function transformBlocks(rawCode, buildLayout, stats, postPrologueVk, prologueLe
     }
   }
 
-  // Append fallthrough JMP/VM_SWITCH and prepend self-modifying DECRYPT_BLK
+  // Append fallthrough jumps, expand indirect computed jumps, and prepend DECRYPT_BLK
   for (let pos = 0; pos < order.length; pos++) {
     const bIdx = order[pos];
     const blk = blocks[bIdx];
@@ -532,7 +565,7 @@ function transformBlocks(rawCode, buildLayout, stats, postPrologueVk, prologueLe
           c: 0,
           targetVmIdx: targetBlk.vmIdx,
           targetBlock: blk.nextBlock,
-          isSyntheticFallthrough: true,
+          isResolvedTarget: true,
           loopDepth: blk.maxLoopDepth,
           isDead: blk.isDead,
           isDecoy: false,
@@ -548,7 +581,7 @@ function transformBlocks(rawCode, buildLayout, stats, postPrologueVk, prologueLe
             b: 0,
             c: 0,
             targetBlock: blk.nextBlock,
-            isSyntheticFallthrough: true,
+            isResolvedTarget: true,
             loopDepth: blk.maxLoopDepth,
             isDead: blk.isDead,
             isDecoy: false,
@@ -559,6 +592,76 @@ function transformBlocks(rawCode, buildLayout, stats, postPrologueVk, prologueLe
       }
     }
 
+    // Resolve JMPs inside this block to cross-bank VM_SWITCH or indirect LOAD_PC_VK + JMP_REG
+    if (!blk.isPrologue && !blk.isDeadTail) {
+      const expanded = [];
+      for (const inst of blk.insts) {
+        if (inst.opName === 'JMP') {
+          const tIdx = inst.isResolvedTarget
+            ? inst.targetBlock
+            : origStartPcToBlockIdx.has(inst.b)
+              ? origStartPcToBlockIdx.get(inst.b)
+              : -1;
+
+          if (tIdx >= 0 && blocks[tIdx].vmIdx !== blk.vmIdx) {
+            expanded.push({
+              opName: 'VM_SWITCH',
+              a: 0,
+              b: 0,
+              c: 0,
+              targetVmIdx: blocks[tIdx].vmIdx,
+              targetBlock: tIdx,
+              isResolvedTarget: true,
+              loopDepth: inst.loopDepth,
+              isDead: inst.isDead,
+              isDecoy: false,
+              isFusedTail: false,
+            });
+            continue;
+          }
+
+          if (
+            profile.enableIndirectJumps &&
+            crypto.randomInt(0, 100) < profile.indirectJumpChance
+          ) {
+            expanded.push({
+              opName: 'LOAD_PC_VK',
+              a: jmpReg,
+              b: 0,
+              c: 0,
+              targetBlock: tIdx,
+              isEndSentinel: tIdx < 0,
+              isIndirectPcLoad: true,
+              loopDepth: inst.loopDepth,
+              isDead: inst.isDead,
+              isDecoy: false,
+              isFusedTail: false,
+            });
+            expanded.push({
+              opName: 'JMP_REG',
+              a: jmpReg,
+              b: 0,
+              c: 0,
+              loopDepth: inst.loopDepth,
+              isDead: inst.isDead,
+              isDecoy: false,
+              isFusedTail: false,
+            });
+            stats.instructions++;
+            continue;
+          }
+
+          if (tIdx >= 0) {
+            inst.targetBlock = tIdx;
+            inst.isResolvedTarget = true;
+          }
+        }
+        expanded.push(inst);
+      }
+      blk.insts = expanded;
+    }
+
+    // Prepend self-modifying block decryptor (after indirect-jump expansion so length is exact)
     if (
       profile.enableBlockEncrypt &&
       !blk.isPrologue &&
@@ -595,6 +698,7 @@ function transformBlocks(rawCode, buildLayout, stats, postPrologueVk, prologueLe
       c: 0,
       vmIdx: entryVmIdx,
       isSyntheticEntry: true,
+      noUnpack: true,
       loopDepth: 0,
       isDead: false,
       isDecoy: false,
@@ -615,7 +719,20 @@ function transformBlocks(rawCode, buildLayout, stats, postPrologueVk, prologueLe
     }
   }
 
-  // Relink jump targets and emit cross-bank VM_SWITCH trampolines
+  function encodeIndirectPc(inst, targetPc) {
+    const bias = crypto.randomInt(100, 4000);
+    inst.b = ((targetPc + bias) ^ (postPrologueVk & 0xffffff)) >>> 0;
+    inst.c = bias;
+  }
+
+  function encodeVmSwitch(inst, targetPc) {
+    const stateId = vmBanks[inst.targetVmIdx].stateId;
+    const bias = crypto.randomInt(100, 4000);
+    inst.a = (stateId ^ (postPrologueVk & 1023)) >>> 0;
+    inst.b = ((targetPc + bias) ^ (postPrologueVk & 0xffffff)) >>> 0;
+    inst.c = bias;
+  }
+
   if (entryJmp) {
     entryJmp.b = blockNewStartPc[0];
   }
@@ -627,37 +744,54 @@ function transformBlocks(rawCode, buildLayout, stats, postPrologueVk, prologueLe
   for (let i = 0; i < baseLen; i++) {
     const inst = newCode[i];
     if (inst.isSyntheticEntry) continue;
-    if (inst.isSyntheticFallthrough) {
+
+    if (inst.isIndirectPcLoad) {
+      if (inst.isEndSentinel || inst.targetBlock < 0) {
+        endSentinelJumps.push(inst);
+      } else {
+        encodeIndirectPc(inst, blockNewStartPc[inst.targetBlock]);
+      }
+      continue;
+    }
+
+    if (inst.opName === 'VM_SWITCH') {
+      if (inst.targetBlock < 0) {
+        endSentinelJumps.push(inst);
+      } else {
+        encodeVmSwitch(inst, blockNewStartPc[inst.targetBlock]);
+      }
+      continue;
+    }
+
+    if (inst.isResolvedTarget) {
       inst.b = blockNewStartPc[inst.targetBlock];
       continue;
     }
+
     if (JUMP_OPS.has(inst.opName)) {
       if (origStartPcToBlockIdx.has(inst.b)) {
         const tIdx = origStartPcToBlockIdx.get(inst.b);
         const tBlk = blocks[tIdx];
         if (inst.vmIdx === tBlk.vmIdx) {
           inst.b = blockNewStartPc[tIdx];
-        } else if (inst.opName === 'JMP') {
-          inst.opName = 'VM_SWITCH';
-          inst.targetVmIdx = tBlk.vmIdx;
-          inst.a = 0;
-          inst.b = blockNewStartPc[tIdx];
-          inst.c = 0;
         } else {
           const tKey = `${inst.vmIdx}:${tIdx}`;
           if (!trampolineMap.has(tKey)) {
-            newCode.push({
+            const tramp = {
               opName: 'VM_SWITCH',
               a: 0,
-              b: blockNewStartPc[tIdx],
+              b: 0,
               c: 0,
               targetVmIdx: tBlk.vmIdx,
+              targetBlock: tIdx,
               vmIdx: inst.vmIdx,
               loopDepth: inst.loopDepth,
               isDead: inst.isDead,
               isDecoy: false,
               isFusedTail: false,
-            });
+            };
+            encodeVmSwitch(tramp, blockNewStartPc[tIdx]);
+            newCode.push(tramp);
             stats.instructions++;
             trampolineMap.set(tKey, newCode.length);
           }
@@ -669,14 +803,19 @@ function transformBlocks(rawCode, buildLayout, stats, postPrologueVk, prologueLe
     }
   }
 
+  const finalEndPc = newCode.length + 1;
   for (const inst of endSentinelJumps) {
-    inst.b = newCode.length + 1;
+    if (inst.isIndirectPcLoad) encodeIndirectPc(inst, finalEndPc);
+    else if (inst.opName === 'VM_SWITCH') encodeVmSwitch(inst, finalEndPc);
+    else inst.b = finalEndPc;
   }
 
-  // Assign per-bank polymorphic opcode slots and accumulate frequency weights
+  // Assign per-bank polymorphic opcode slots, weights, and UNPACK_INST eligibility tags
   for (let i = 0; i < newCode.length; i++) {
     const inst = newCode[i];
     const bank = vmBanks[inst.vmIdx];
+    inst.canUnpack = false;
+
     if (inst.isFusedTail) {
       inst.slot = newCode[i - 1].slot;
       inst.op = 0;
@@ -689,6 +828,17 @@ function transformBlocks(rawCode, buildLayout, stats, postPrologueVk, prologueLe
       inst.op = 0;
       if (!inst.isDead) {
         bank.allSlots[inst.slot].weight += Math.pow(16, Math.min(inst.loopDepth, 3));
+      }
+
+      if (
+        profile.enableInstUnpack &&
+        !inst.isSyntheticEntry &&
+        !inst.noUnpack &&
+        !inst.isDead &&
+        !NO_UNPACK_OPS.has(inst.opName) &&
+        crypto.randomInt(0, 100) < profile.instUnpackChance
+      ) {
+        inst.canUnpack = true;
       }
     }
   }
@@ -706,6 +856,7 @@ export function compileChunkToBytecode(chunk, buildLayout) {
     const vmIdx = crypto.randomInt(0, vmBanks.length);
     const bank = vmBanks[vmIdx];
     const protoKey = crypto.randomInt(1, 255);
+    const postPrologueVk = initProtoVk(buildLayout.vKey, protoKey, buildLayout.vkInitMul);
     const numParams = crypto.randomInt(1, 4);
     const maxReg = numParams + crypto.randomInt(5, 11);
     const consts = [];
@@ -738,6 +889,7 @@ export function compileChunkToBytecode(chunk, buildLayout) {
         b,
         c,
         isFusedTail: false,
+        canUnpack: false,
       });
       return code.length;
     };
@@ -749,7 +901,7 @@ export function compileChunkToBytecode(chunk, buildLayout) {
       const rC = crypto.randomInt(1, maxReg - 1);
       const kIdx = crypto.randomInt(1, consts.length + 1);
       const kIdx2 = crypto.randomInt(1, consts.length + 1);
-      const roll = crypto.randomInt(0, 13);
+      const roll = crypto.randomInt(0, 14);
 
       if (roll === 0) pushInst('GETGLOBAL', rA, kIdx, 0);
       else if (roll === 1) pushInst('LOADK', rA, kIdx, 0);
@@ -763,7 +915,10 @@ export function compileChunkToBytecode(chunk, buildLayout) {
       else if (roll === 9) pushInst('CALLG1', rA, kIdx, rC);
       else if (roll === 10 && protos.length > 0) pushInst('CLOSURE', rA, 1, 0);
       else if (roll === 11) pushInst(pickRandom(['LOAD_GAME', 'LOAD_WS', 'LOAD_TASK', 'LOAD_MATH']), rA, 0, 0);
-      else {
+      else if (roll === 12) {
+        const bias = crypto.randomInt(100000000, 200000000);
+        pushInst('LOADN_VK', rA, ((crypto.randomInt(1, 50000) + bias) ^ postPrologueVk) >>> 0, bias);
+      } else {
         stats.instructions++;
         code.push({
           vmIdx,
@@ -774,6 +929,7 @@ export function compileChunkToBytecode(chunk, buildLayout) {
           b: rB,
           c: rC,
           isFusedTail: false,
+          canUnpack: false,
         });
       }
     }
@@ -785,6 +941,7 @@ export function compileChunkToBytecode(chunk, buildLayout) {
       isVararg: crypto.randomInt(0, 2) === 1,
       maxReg,
       protoKey,
+      postPrologueVk,
       entryVmIdx: vmIdx,
       consts,
       code,
@@ -916,6 +1073,39 @@ export function compileChunkToBytecode(chunk, buildLayout) {
       return addAsciiConst(pickRandom(DECOY_STRINGS));
     }
 
+    // Emit execution-path KEY_STEP prologue (executes strictly once at entry)
+    let postPrologueVk = initProtoVk(buildLayout.vKey, protoKey, buildLayout.vkInitMul);
+    const keyStepCount = profile.keyStepCount ?? 0;
+    for (let ks = 0; ks < keyStepCount; ks++) {
+      const salt = crypto.randomInt(1000, 0x1fffffff);
+      emit('KEY_STEP', salt, 0, 0);
+      postPrologueVk = stepVk(
+        postPrologueVk,
+        salt,
+        buildLayout.vkStepMul,
+        buildLayout.vkStepAdd,
+        buildLayout.vkStepShift,
+      );
+    }
+    const prologueLen = code.length;
+
+    function emitLoadNum(destReg, val) {
+      const n = Number(val);
+      if (
+        profile.enableVkNum &&
+        Number.isInteger(n) &&
+        !Object.is(n, -0) &&
+        n >= -100000000 &&
+        n <= 100000000
+      ) {
+        const bias = crypto.randomInt(100000000, 200000000);
+        const encoded = ((n + bias) ^ postPrologueVk) >>> 0;
+        emit('LOADN_VK', destReg, encoded, bias);
+      } else {
+        emit('LOADK', destReg, addNumConst(n), 0);
+      }
+    }
+
     function emitJunkInstructions(regs, count, fakeProtoIds) {
       const prevDead = inDeadCode;
       inDeadCode = true;
@@ -941,39 +1131,17 @@ export function compileChunkToBytecode(chunk, buildLayout) {
       inDeadCode = prevDead;
     }
 
+    // Runtime vk-dependent opaque predicate (impossible to fold statically)
     function emitOpaqueJunkBlock(fakeProtoIds) {
       const savedTop = regTop;
       const r1 = allocReg();
       const r2 = allocReg();
       const r3 = allocReg();
       const r4 = allocReg();
-      const variant = crypto.randomInt(0, 3);
-      let skipPc;
 
-      const prevDead = inDeadCode;
-      inDeadCode = true;
-      if (variant === 0) {
-        const n = crypto.randomInt(17, 899);
-        emit('LOADK', r1, addNumConst(n), 0);
-        emit('LOADK', r2, addNumConst(n + 1), 0);
-        emit('MUL', r3, r1, r2);
-        emit('MODK', r3, r3, addNumConst(2));
-        skipPc = emit('NEQKJMPF', r3, 0, addNumConst(0));
-      } else if (variant === 1) {
-        const odd = 2 * crypto.randomInt(13, 440) + 1;
-        emit('LOADK', r1, addNumConst(odd), 0);
-        emit('MODK', r3, r1, addNumConst(2));
-        skipPc = emit('EQKJMPF', r3, 0, addNumConst(0));
-      } else {
-        const a = crypto.randomInt(7, 251);
-        const b = crypto.randomInt(7, 251);
-        emit('LOADK', r1, addNumConst(a), 0);
-        emit('LOADK', r2, addNumConst(b), 0);
-        emit('MUL', r3, r1, r2);
-        emit('MUL', r4, r2, r1);
-        skipPc = emit('NEQJMPF', r3, 0, r4);
-      }
-      inDeadCode = prevDead;
+      const mask = crypto.randomInt(0x111, 0xfff);
+      const expected = (postPrologueVk & mask) >>> 0;
+      const skipPc = emit('VK_OPAQUE', mask, 0, expected);
 
       emitJunkInstructions([r1, r2, r3, r4], randRange(profile.opaqueJunkRange), fakeProtoIds);
       patchJump(skipPc, currentPc());
@@ -1193,22 +1361,6 @@ export function compileChunkToBytecode(chunk, buildLayout) {
       resolveUpvalue,
     };
 
-    // Emit execution-path KEY_STEP prologue (executes strictly once at entry)
-    let postPrologueVk = initProtoVk(buildLayout.vKey, protoKey, buildLayout.vkInitMul);
-    const keyStepCount = profile.keyStepCount ?? 0;
-    for (let ks = 0; ks < keyStepCount; ks++) {
-      const salt = crypto.randomInt(1000, 0x1fffffff);
-      emit('KEY_STEP', salt, 0, 0);
-      postPrologueVk = stepVk(
-        postPrologueVk,
-        salt,
-        buildLayout.vkStepMul,
-        buildLayout.vkStepAdd,
-        buildLayout.vkStepShift,
-      );
-    }
-    const prologueLen = code.length;
-
     const fakeProtoIds = [];
     if (isRoot) {
       const preFakeCount = randRange(profile.preFakeProtos);
@@ -1251,11 +1403,9 @@ export function compileChunkToBytecode(chunk, buildLayout) {
           emit('LOADBOOL', destReg, expr.value ? 1 : 0, 0);
           break;
 
-        case 'NumberLiteral': {
-          const k = addNumConst(expr.value);
-          emit('LOADK', destReg, k, 0);
+        case 'NumberLiteral':
+          emitLoadNum(destReg, expr.value);
           break;
-        }
 
         case 'StringLiteral': {
           const k = addBytesConst(expr.bytes);
@@ -1324,7 +1474,7 @@ export function compileChunkToBytecode(chunk, buildLayout) {
           if (expr.operator === '-') {
             const folded = getConstNumber(expr);
             if (folded !== null) {
-              emit('LOADK', destReg, addNumConst(folded), 0);
+              emitLoadNum(destReg, folded);
               break;
             }
           }
@@ -1357,7 +1507,7 @@ export function compileChunkToBytecode(chunk, buildLayout) {
           if (lNum !== null && rNum !== null) {
             const folded = foldBinaryNumbers(op, lNum, rNum);
             if (folded !== null) {
-              emit('LOADK', destReg, addNumConst(folded), 0);
+              emitLoadNum(destReg, folded);
               break;
             }
           }
@@ -1405,7 +1555,6 @@ export function compileChunkToBytecode(chunk, buildLayout) {
         }
 
         case 'CallExpression': {
-          // Fast 0-arg call (0 or 1 return)
           if ((retCount === 0 || retCount === 1) && expr.args.length === 0) {
             const fnReg = compileExprToReg(expr.callee);
             emit('CALL0', destReg, fnReg, retCount);
@@ -1413,7 +1562,6 @@ export function compileChunkToBytecode(chunk, buildLayout) {
             break;
           }
 
-          // Fast 1-arg call (1 return)
           if (retCount === 1 && expr.args.length === 1 && !isMultiResultExpr(expr.args[0])) {
             if (expr.callee.type === 'Identifier') {
               const resolved = lookupVar(expr.callee.name);
@@ -1440,7 +1588,6 @@ export function compileChunkToBytecode(chunk, buildLayout) {
             break;
           }
 
-          // Fast 2-arg call (0 or 1 return)
           if (
             (retCount === 0 || retCount === 1) &&
             expr.args.length === 2 &&
@@ -2068,7 +2215,7 @@ export function compileChunkToBytecode(chunk, buildLayout) {
           if (stmt.step) {
             compileExpr(stmt.step, stepReg, 1);
           } else {
-            emit('LOADK', stepReg, addNumConst(1), 0);
+            emitLoadNum(stepReg, 1);
           }
 
           const prepPc = emit('FORPREP', idxReg, 0, 0);
@@ -2233,6 +2380,10 @@ export function compileChunkToBytecode(chunk, buildLayout) {
       }
     }
 
+    // Dedicated scratch register strictly above all user registers for indirect JMP_REG
+    const jmpReg = maxReg + 1;
+    maxReg = jmpReg;
+
     const { finalCode, entryVmIdx } = transformBlocks(
       code,
       buildLayout,
@@ -2240,6 +2391,7 @@ export function compileChunkToBytecode(chunk, buildLayout) {
       postPrologueVk,
       prologueLen,
       deadTailStartPc,
+      jmpReg,
     );
 
     return {
@@ -2247,6 +2399,7 @@ export function compileChunkToBytecode(chunk, buildLayout) {
       isVararg: Boolean(fnInfo.isVararg),
       maxReg,
       protoKey,
+      postPrologueVk,
       entryVmIdx,
       consts: shuffledConsts,
       code: finalCode,
