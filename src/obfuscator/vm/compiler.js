@@ -1,3 +1,5 @@
+import crypto from 'node:crypto';
+
 const COMPOUND_TO_BIN = {
   '+=': '+',
   '-=': '-',
@@ -39,6 +41,17 @@ const SAFE_DIRECT_ASSIGN_TYPES = new Set([
   'FunctionExpression',
 ]);
 
+const DECOY_STRINGS = [
+  'Players', 'ReplicatedStorage', 'RunService', 'Workspace', 'HttpService',
+  'TweenService', 'UserInputService', 'Lighting', 'CoreGui', 'StarterGui',
+  'GetService', 'FindFirstChild', 'WaitForChild', 'GetDescendants', 'IsA',
+  'LocalPlayer', 'Character', 'HumanoidRootPart', 'Humanoid', 'CFrame',
+  'Vector3', 'FireServer', 'InvokeServer', 'OnClientEvent', 'Heartbeat',
+  'RenderStepped', 'Connect', 'Disconnect', 'Clone', 'Destroy',
+  'SetAttribute', 'GetAttribute', 'game', 'workspace', 'task', 'script',
+  '__index', '__newindex', '__call', 'metatable', 'checksum', 'payload',
+];
+
 function isSafeDirectAssignExpr(expr) {
   if (!expr) return false;
   if (SAFE_DIRECT_ASSIGN_TYPES.has(expr.type)) return true;
@@ -48,8 +61,12 @@ function isSafeDirectAssignExpr(expr) {
   return false;
 }
 
+function pickRandom(arr) {
+  return arr[crypto.randomInt(0, arr.length)];
+}
+
 /**
- * Pass 1: วิเคราะห์ Lexical Scope เพื่อหาว่าตัวแปร local ตัวไหนถูก closure ภายในจับไปใช้ (captured)
+ * Pass 1: วิเคราะห์ Lexical Scope เพื่อหาตัวแปร local ที่ถูก closure ภายในจับไปใช้ (captured)
  */
 function analyzeCaptures(chunk) {
   let nextSymId = 1;
@@ -241,12 +258,94 @@ function isMultiResultExpr(expr) {
 }
 
 export function compileChunkToBytecode(chunk, buildLayout) {
-  const { opMap } = buildLayout;
+  const { pickOp, decoyOps } = buildLayout;
   const { capturedSymbols, nodeSymbols } = analyzeCaptures(chunk);
   const stats = { functions: 0, instructions: 0, constants: 0 };
 
+  /**
+   * Generates a realistic decoy nested prototype to inflate VM density
+   */
+  function buildFakeProto(nestedDepth = 0) {
+    stats.functions++;
+    const numParams = crypto.randomInt(1, 4);
+    const maxReg = numParams + crypto.randomInt(5, 10);
+    const consts = [];
+    const code = [];
+    const protos = [];
+
+    const constTarget = crypto.randomInt(8, 16);
+    for (let i = 0; i < constTarget; i++) {
+      if (i % 3 === 0) {
+        consts.push({ type: 'num', value: crypto.randomInt(1, 9999) });
+      } else {
+        const s = pickRandom(DECOY_STRINGS);
+        consts.push({ type: 'str', bytes: Array.from(Buffer.from(s, 'utf8')) });
+      }
+      stats.constants++;
+    }
+
+    if (nestedDepth < 1 && crypto.randomInt(0, 2) === 1) {
+      protos.push(buildFakeProto(nestedDepth + 1));
+    }
+
+    const pushInst = (opName, a, b, c) => {
+      stats.instructions++;
+      code.push({ op: pickOp(opName), opName, a, b, c });
+      return code.length;
+    };
+
+    const instCount = crypto.randomInt(16, 30);
+    for (let i = 0; i < instCount; i++) {
+      const rA = crypto.randomInt(1, maxReg - 1);
+      const rB = crypto.randomInt(1, maxReg - 1);
+      const rC = crypto.randomInt(1, maxReg - 1);
+      const kIdx = crypto.randomInt(1, consts.length + 1);
+      const roll = crypto.randomInt(0, 10);
+
+      if (roll === 0) {
+        pushInst('GETGLOBAL', rA, kIdx, 0);
+      } else if (roll === 1) {
+        pushInst('LOADK', rA, kIdx, 0);
+      } else if (roll === 2) {
+        pushInst('GETFIELD', rA, rB, kIdx);
+      } else if (roll === 3) {
+        pushInst('SELF', rA, rB, kIdx);
+      } else if (roll === 4) {
+        pushInst(pickRandom(['ADD', 'SUB', 'MUL', 'MOD']), rA, rB, rC);
+      } else if (roll === 5) {
+        pushInst(pickRandom(['EQ', 'NEQ', 'LT', 'LE']), rA, rB, rC);
+      } else if (roll === 6) {
+        pushInst('NEWTABLE', rA, 0, 0);
+      } else if (roll === 7 && protos.length > 0) {
+        pushInst('CLOSURE', rA, 1, 0);
+      } else {
+        stats.instructions++;
+        code.push({
+          op: pickRandom(decoyOps),
+          opName: 'DECOY',
+          a: rA,
+          b: rB,
+          c: rC,
+        });
+      }
+    }
+
+    pushInst('RETURN', 1, crypto.randomInt(0, 2), 0);
+
+    return {
+      numParams,
+      isVararg: crypto.randomInt(0, 2) === 1,
+      maxReg,
+      consts,
+      code,
+      upvalues: [],
+      protos,
+    };
+  }
+
   function compileProto(fnInfo, parentCtx) {
     stats.functions++;
+    const isRoot = parentCtx === null;
     const code = [];
     const consts = [];
     const constCache = new Map();
@@ -257,6 +356,7 @@ export function compileChunkToBytecode(chunk, buildLayout) {
     let regTop = 1;
     let maxReg = 1;
     let activeScope = null;
+    let loopDepth = 0;
     const loopStack = [];
 
     function reserveMaxReg(r) {
@@ -275,7 +375,13 @@ export function compileChunkToBytecode(chunk, buildLayout) {
 
     function emit(opName, a = 0, b = 0, c = 0) {
       stats.instructions++;
-      code.push({ op: opMap[opName], opName, a, b, c });
+      code.push({ op: pickOp(opName), opName, a, b, c });
+      return code.length;
+    }
+
+    function emitDecoyRaw(a, b, c) {
+      stats.instructions++;
+      code.push({ op: pickRandom(decoyOps), opName: 'DECOY', a, b, c });
       return code.length;
     }
 
@@ -310,6 +416,103 @@ export function compileChunkToBytecode(chunk, buildLayout) {
 
     function addAsciiConst(str) {
       return addBytesConst(Buffer.from(str, 'utf8'));
+    }
+
+    function addDecoyConst() {
+      if (crypto.randomInt(0, 3) === 0) {
+        return addNumConst(crypto.randomInt(10, 99999));
+      }
+      return addAsciiConst(pickRandom(DECOY_STRINGS));
+    }
+
+    function emitJunkInstructions(regs, count, fakeProtoIds) {
+      const [r1, r2, r3, r4] = regs;
+      for (let i = 0; i < count; i++) {
+        const pick = crypto.randomInt(0, 11);
+        if (pick === 0) {
+          emit('GETGLOBAL', r1, addAsciiConst(pickRandom(DECOY_STRINGS)), 0);
+        } else if (pick === 1) {
+          emit('LOADK', r2, addDecoyConst(), 0);
+        } else if (pick === 2) {
+          emit('SELF', r2, r1, addAsciiConst(pickRandom(DECOY_STRINGS)));
+        } else if (pick === 3) {
+          emit('GETFIELD', r3, r1, addAsciiConst(pickRandom(DECOY_STRINGS)));
+        } else if (pick === 4) {
+          emit('NEWTABLE', r3, 0, 0);
+          emit('SETFIELD', r3, addAsciiConst(pickRandom(DECOY_STRINGS)), r2);
+        } else if (pick === 5) {
+          emit(pickRandom(['ADD', 'SUB', 'MUL', 'MOD']), r4, r2, r3);
+        } else if (pick === 6) {
+          emit(pickRandom(['EQ', 'NEQ', 'LT', 'LE']), r4, r2, r3);
+        } else if (pick === 7) {
+          emit('CALL', r2, 1, 1);
+        } else if (pick === 8 && fakeProtoIds.length > 0) {
+          emit('CLOSURE', r3, pickRandom(fakeProtoIds), 0);
+        } else if (pick === 9) {
+          emit('RETURN', r1, 1, 0);
+        } else {
+          emitDecoyRaw(pickRandom(regs), pickRandom(regs), pickRandom(regs));
+        }
+      }
+    }
+
+    /**
+     * Emits an opaque-predicate guarded dead block (only used in root non-loop paths)
+     */
+    function emitOpaqueJunkBlock(fakeProtoIds) {
+      const savedTop = regTop;
+      const r1 = allocReg();
+      const r2 = allocReg();
+      const r3 = allocReg();
+      const r4 = allocReg();
+      const variant = crypto.randomInt(0, 3);
+      let skipPc;
+
+      if (variant === 0) {
+        // n * (n + 1) % 2 == 0 is ALWAYS true
+        const n = crypto.randomInt(17, 899);
+        emit('LOADK', r1, addNumConst(n), 0);
+        emit('LOADK', r2, addNumConst(n + 1), 0);
+        emit('MUL', r3, r1, r2);
+        emit('LOADK', r4, addNumConst(2), 0);
+        emit('MOD', r3, r3, r4);
+        emit('LOADK', r4, addNumConst(0), 0);
+        emit('EQ', r3, r3, r4);
+        skipPc = emit('JMPT', r3, 0, 0);
+      } else if (variant === 1) {
+        // (2k + 1) % 2 == 0 is ALWAYS false
+        const odd = 2 * crypto.randomInt(13, 440) + 1;
+        emit('LOADK', r1, addNumConst(odd), 0);
+        emit('LOADK', r2, addNumConst(2), 0);
+        emit('MOD', r3, r1, r2);
+        emit('LOADK', r4, addNumConst(0), 0);
+        emit('EQ', r3, r3, r4);
+        skipPc = emit('JMPF', r3, 0, 0);
+      } else {
+        // a * b == b * a is ALWAYS true
+        const a = crypto.randomInt(7, 251);
+        const b = crypto.randomInt(7, 251);
+        emit('LOADK', r1, addNumConst(a), 0);
+        emit('LOADK', r2, addNumConst(b), 0);
+        emit('MUL', r3, r1, r2);
+        emit('MUL', r4, r2, r1);
+        emit('EQ', r3, r3, r4);
+        skipPc = emit('JMPT', r3, 0, 0);
+      }
+
+      emitJunkInstructions([r1, r2, r3, r4], crypto.randomInt(10, 18), fakeProtoIds);
+      patchJump(skipPc, currentPc());
+      freeTo(savedTop);
+    }
+
+    /**
+     * Appends unreachable dead code after the final RETURN (0% runtime overhead!)
+     */
+    function emitDeadTail(fakeProtoIds, count) {
+      reserveMaxReg(4);
+      const regs = [1, 2, 3, 4];
+      emitJunkInstructions(regs, count, fakeProtoIds);
+      emit('RETURN', 1, 0, 0);
     }
 
     function pushScope() {
@@ -424,6 +627,16 @@ export function compileChunkToBytecode(chunk, buildLayout) {
       findLocalByName,
       resolveUpvalue,
     };
+
+    // Inject fake nested prototypes into root chunk
+    const fakeProtoIds = [];
+    if (isRoot) {
+      const preFakeCount = crypto.randomInt(2, 4);
+      for (let i = 0; i < preFakeCount; i++) {
+        protos.push(buildFakeProto(0));
+        fakeProtoIds.push(protos.length);
+      }
+    }
 
     pushScope();
     let paramIndex = 0;
@@ -549,7 +762,6 @@ export function compileChunkToBytecode(chunk, buildLayout) {
           const callBase = regTop;
           let funcReg;
           if (retCount === -1) {
-            // Callers with retCount === -1 pre-allocate destReg at top of stack
             funcReg = destReg;
             freeTo(funcReg + 1);
           } else {
@@ -661,7 +873,6 @@ export function compileChunkToBytecode(chunk, buildLayout) {
           const flushArrayBatch = (isOpenEnd = false) => {
             if (batchRegs.length === 0) return;
             const count = isOpenEnd ? -1 : batchRegs.length;
-            // B = count (or -1 for MULTIRES), C = starting array index
             emit('SETLIST', tblReg, count, arrayIdx);
             if (!isOpenEnd) arrayIdx += batchRegs.length;
             batchRegs = [];
@@ -785,9 +996,19 @@ export function compileChunkToBytecode(chunk, buildLayout) {
       }
     }
 
-    function compileBlock(stmts) {
+    function compileBlock(stmts, injectRootOpaque = false) {
+      let injected = 0;
+      const maxInjections = 5;
+      if (injectRootOpaque && loopDepth === 0) {
+        emitOpaqueJunkBlock(fakeProtoIds);
+        injected++;
+      }
       for (const stmt of stmts) {
         compileStmt(stmt);
+        if (injectRootOpaque && loopDepth === 0 && injected < maxInjections && stmt.type !== 'ReturnStatement') {
+          emitOpaqueJunkBlock(fakeProtoIds);
+          injected++;
+        }
       }
     }
 
@@ -873,7 +1094,6 @@ export function compileChunkToBytecode(chunk, buildLayout) {
         }
 
         case 'AssignmentStatement': {
-          // Fast-path for single assignment (eliminates redundant MOVE in hot loops)
           if (stmt.targets.length === 1 && stmt.values.length === 1) {
             const t = stmt.targets[0];
             const val = stmt.values[0];
@@ -916,7 +1136,6 @@ export function compileChunkToBytecode(chunk, buildLayout) {
             }
           }
 
-          // General multi-assignment
           const preparedTargets = stmt.targets.map((t) => {
             if (t.type === 'Identifier') {
               return { kind: 'var', resolved: lookupVar(t.name) };
@@ -1046,6 +1265,7 @@ export function compileChunkToBytecode(chunk, buildLayout) {
         case 'WhileStatement': {
           const loopCtx = { breakJumps: [], continueJumps: [] };
           loopStack.push(loopCtx);
+          loopDepth++;
 
           const condPc = currentPc();
           const condReg = compileExprToReg(stmt.condition);
@@ -1062,6 +1282,7 @@ export function compileChunkToBytecode(chunk, buildLayout) {
           patchJump(exitJmp, endPc);
           for (const j of loopCtx.breakJumps) patchJump(j, endPc);
           for (const j of loopCtx.continueJumps) patchJump(j, condPc);
+          loopDepth--;
           loopStack.pop();
           break;
         }
@@ -1069,6 +1290,7 @@ export function compileChunkToBytecode(chunk, buildLayout) {
         case 'RepeatStatement': {
           const loopCtx = { breakJumps: [], continueJumps: [] };
           loopStack.push(loopCtx);
+          loopDepth++;
 
           const startPc = currentPc();
           pushScope();
@@ -1082,6 +1304,7 @@ export function compileChunkToBytecode(chunk, buildLayout) {
           const endPc = currentPc();
           for (const j of loopCtx.breakJumps) patchJump(j, endPc);
           for (const j of loopCtx.continueJumps) patchJump(j, condPc);
+          loopDepth--;
           loopStack.pop();
           break;
         }
@@ -1104,7 +1327,6 @@ export function compileChunkToBytecode(chunk, buildLayout) {
           const prepPc = emit('FORPREP', idxReg, 0, 0);
           const bodyPc = currentPc();
 
-          // FORLOOP already writes idx into R[userReg] (A + 3), so only box when captured
           const entry = bindLocal(stmt.variable.name, stmt.variable, userReg);
           if (entry.boxed) {
             emit('NEWBOX', userReg, idxReg, 0);
@@ -1112,7 +1334,9 @@ export function compileChunkToBytecode(chunk, buildLayout) {
 
           const loopCtx = { breakJumps: [], continueJumps: [] };
           loopStack.push(loopCtx);
+          loopDepth++;
           compileBlock(stmt.body);
+          loopDepth--;
           loopStack.pop();
 
           const stepPc = currentPc();
@@ -1148,7 +1372,9 @@ export function compileChunkToBytecode(chunk, buildLayout) {
 
           const loopCtx = { breakJumps: [], continueJumps: [] };
           loopStack.push(loopCtx);
+          loopDepth++;
           compileBlock(stmt.body);
+          loopDepth--;
           loopStack.pop();
 
           const loopPc = currentPc();
@@ -1207,15 +1433,65 @@ export function compileChunkToBytecode(chunk, buildLayout) {
       }
     }
 
-    compileBlock(fnInfo.body);
+    compileBlock(fnInfo.body, isRoot);
     emit('RETURN', 1, 0, 0);
+
+    // Add post-return fake protos & unreachable dead tail (0% runtime overhead)
+    if (isRoot) {
+      const postFakeCount = crypto.randomInt(1, 3);
+      for (let i = 0; i < postFakeCount; i++) {
+        protos.push(buildFakeProto(0));
+        fakeProtoIds.push(protos.length);
+      }
+      emitDeadTail(fakeProtoIds, crypto.randomInt(24, 38));
+    } else {
+      emitDeadTail([], crypto.randomInt(8, 16));
+    }
+
     popScope();
+
+    // Inject extra decoy constants & shuffle the entire constant pool
+    const extraDecoys = isRoot
+      ? Math.max(0, 24 - consts.length) + crypto.randomInt(6, 12)
+      : consts.length < 24
+        ? crypto.randomInt(4, 8)
+        : 0;
+    for (let i = 0; i < extraDecoys; i++) {
+      addDecoyConst();
+    }
+
+    const order = consts.map((_, i) => i);
+    for (let i = order.length - 1; i > 0; i--) {
+      const j = crypto.randomInt(0, i + 1);
+      [order[i], order[j]] = [order[j], order[i]];
+    }
+
+    const shuffledConsts = new Array(consts.length);
+    const oldToNew = new Array(consts.length + 1);
+    for (let newIdx = 0; newIdx < order.length; newIdx++) {
+      const oldIdx = order[newIdx];
+      shuffledConsts[newIdx] = consts[oldIdx];
+      oldToNew[oldIdx + 1] = newIdx + 1;
+    }
+
+    for (const inst of code) {
+      if (
+        inst.opName === 'LOADK' ||
+        inst.opName === 'GETGLOBAL' ||
+        inst.opName === 'SETGLOBAL' ||
+        inst.opName === 'SETFIELD'
+      ) {
+        inst.b = oldToNew[inst.b];
+      } else if (inst.opName === 'GETFIELD' || inst.opName === 'SELF') {
+        inst.c = oldToNew[inst.c];
+      }
+    }
 
     return {
       numParams,
       isVararg: Boolean(fnInfo.isVararg),
       maxReg,
-      consts,
+      consts: shuffledConsts,
       code,
       upvalues,
       protos,
