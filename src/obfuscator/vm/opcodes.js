@@ -13,16 +13,16 @@ export const OP_NAMES = [
   'SETUPVAL',
   'GETGLOBAL',
   'SETGLOBAL',
-  'GETGFIELD',
   'NEWTABLE',
   'GETTABLE',
   'SETTABLE',
   'GETFIELD',
   'SETFIELD',
-  'SETFIELDK',
   'SETLIST',
   'SELF',
-  'SELFCALL0',
+  'GETGFIELD',
+  'GETGSELF',
+  'SETFIELDK',
   'ADD',
   'SUB',
   'MUL',
@@ -57,10 +57,13 @@ export const OP_NAMES = [
   'LEKJMPF',
   'GTKJMPF',
   'GEKJMPF',
+  'EQKJMPF',
+  'NEQKJMPF',
   'CALL',
   'CALL1',
   'CALLUV1',
   'CALLUV1B',
+  'CALLG1',
   'RETURN',
   'CLOSURE',
   'VARARG',
@@ -70,20 +73,22 @@ export const OP_NAMES = [
   'FORGLOOP',
 ];
 
-const POLY_OPS_NORMAL = ['LOADK', 'MOVE', 'GETGFIELD', 'CALL', 'JMP'];
+const POLY_OPS_NORMAL = ['LOADK', 'MOVE', 'CALL', 'JMP', 'GETGFIELD', 'SETFIELDK'];
 
 const POLY_OPS_HEAVY = [
-  'LOADK', 'MOVE', 'GETGLOBAL', 'GETGFIELD', 'GETFIELD', 'SETFIELD', 'SETFIELDK',
-  'SELF', 'SELFCALL0', 'ADD', 'SUB', 'MUL', 'ADDK', 'MULK',
+  'LOADK', 'MOVE', 'GETGLOBAL', 'GETFIELD', 'SETFIELD',
+  'SELF', 'GETGFIELD', 'GETGSELF', 'SETFIELDK', 'CALLG1',
+  'ADD', 'SUB', 'MUL', 'ADDK', 'MULK',
   'JMP', 'JMPF', 'CALL', 'RETURN',
 ];
 
 const POLY_OPS_MAX = [
-  'LOADK', 'MOVE', 'GETUPVAL', 'GETGLOBAL', 'SETGLOBAL', 'GETGFIELD',
-  'GETFIELD', 'SETFIELD', 'SETFIELDK', 'GETTABLE', 'SETTABLE', 'NEWTABLE',
-  'SELF', 'SELFCALL0', 'ADD', 'SUB', 'MUL', 'DIV', 'MOD', 'ADDK', 'SUBK', 'MULK',
+  'LOADK', 'MOVE', 'GETUPVAL', 'GETGLOBAL', 'SETGLOBAL',
+  'GETFIELD', 'SETFIELD', 'GETTABLE', 'SETTABLE', 'NEWTABLE',
+  'SELF', 'GETGFIELD', 'GETGSELF', 'SETFIELDK', 'CALLG1',
+  'ADD', 'SUB', 'MUL', 'DIV', 'MOD', 'ADDK', 'SUBK', 'MULK',
   'CONCAT', 'EQ', 'NEQ', 'LT', 'LE', 'JMP', 'JMPF', 'JMPT',
-  'CALL', 'CALL1', 'CALLUV1', 'RETURN',
+  'EQKJMPF', 'NEQKJMPF', 'CALL', 'CALL1', 'CALLUV1', 'RETURN',
 ];
 
 export const VM_DENSITY_PROFILES = Object.freeze({
@@ -108,6 +113,7 @@ export const VM_DENSITY_PROFILES = Object.freeze({
     childExtraConsts: [2, 4],
     payloadTargetChunks: 28,
     decoyPayloadChunks: 4,
+    decoyCffStates: 2,
     compoundNumbers: false,
   }),
   heavy: Object.freeze({
@@ -131,6 +137,7 @@ export const VM_DENSITY_PROFILES = Object.freeze({
     childExtraConsts: [4, 8],
     payloadTargetChunks: 44,
     decoyPayloadChunks: 8,
+    decoyCffStates: 3,
     compoundNumbers: false,
   }),
   max: Object.freeze({
@@ -154,6 +161,7 @@ export const VM_DENSITY_PROFILES = Object.freeze({
     childExtraConsts: [10, 16],
     payloadTargetChunks: 75,
     decoyPayloadChunks: 16,
+    decoyCffStates: 5,
     compoundNumbers: true,
   }),
 });
@@ -268,13 +276,13 @@ export function createBuildLayout(rawDensity = 'heavy') {
     'isVararg',
     'maxReg',
     'K',
+    'KS',
     'cOp',
     'cA',
     'cB',
     'cC',
     'uv',
     'protos',
-    'pool',
     'pKey',
   ];
   const slotIndices = shuffleArray(slotNames.map((_, i) => i + 1));
@@ -314,16 +322,6 @@ export function createBuildLayout(rawDensity = 'heavy') {
     hookA,
     hookB,
     hookExp: hookA ^ hookB,
-    tampKeys: [
-      crypto.randomInt(17, 120),
-      crypto.randomInt(17, 120),
-      crypto.randomInt(17, 120),
-      crypto.randomInt(17, 120),
-    ],
-    dynSalt: crypto.randomInt(12000, 58000),
-    csum1: 0,
-    csum2: 0,
-    dynKVal: 0,
     xorKey: crypto.randomInt(17, 251),
     iv: crypto.randomInt(11, 245),
     stepMul: 2 * crypto.randomInt(3, 120) + 1,
@@ -337,6 +335,7 @@ export function createBuildLayout(rawDensity = 'heavy') {
     bOff: crypto.randomInt(-3000, 3000),
     cOff: crypto.randomInt(-3000, 3000),
     strKey: crypto.randomInt(19, 239),
+    storedStrKey: 0,
     strIdxStep: 2 * crypto.randomInt(3, 117) + 1,
     strPosStep: 2 * crypto.randomInt(3, 117) + 1,
   };
