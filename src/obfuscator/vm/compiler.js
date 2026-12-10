@@ -105,8 +105,7 @@ const UNCONDITIONAL_END_OPS = new Set([
   'RETURN',
   'FORPREP',
   'FORGPREP',
-  'VM_SWITCH',
-  'JMP_REG',
+  'FLOW_GO',
 ]);
 
 const FUSION_PAIRS = new Map([
@@ -120,6 +119,8 @@ const FUSION_PAIRS = new Map([
   ['NEWTABLE|SETFIELDK', 'FUSE_NEWT_SETFK'],
   ['LOADN_VK|LOADN_VK', 'FUSE_LOADN2'],
   ['GETFIELD|CALL1', 'FUSE_GETF_CALL1'],
+  ['LOADK|SETFIELD', 'FUSE_LOADK_SETF'],
+  ['GETFIELD|GETTABLE', 'FUSE_GETF_GETT'],
 ]);
 
 const NO_UNPACK_OPS = new Set([
@@ -127,9 +128,8 @@ const NO_UNPACK_OPS = new Set([
   'KEY_STEP',
   'DECRYPT_BLK',
   'UNPACK_INST',
-  'VM_SWITCH',
+  'FLOW_GO',
   'LOADN_VK',
-  'LOAD_PC_VK',
   'FUSE_LOADN2',
 ]);
 
@@ -161,6 +161,17 @@ function pickRandom(arr) {
 function randRange([min, max]) {
   if (min >= max) return min;
   return crypto.randomInt(min, max + 1);
+}
+
+function sliceByteArray(bytes) {
+  const len = bytes.length;
+  if (len >= 12 && crypto.randomInt(0, 2) === 0) {
+    const cut1 = crypto.randomInt(2, Math.floor(len / 2));
+    const cut2 = crypto.randomInt(cut1 + 2, len - 1);
+    return [bytes.slice(0, cut1), bytes.slice(cut1, cut2), bytes.slice(cut2)];
+  }
+  const cut = crypto.randomInt(2, len - 1);
+  return [bytes.slice(0, cut), bytes.slice(cut)];
 }
 
 function getConstNumber(expr) {
@@ -407,7 +418,7 @@ function fuseBlockSuperinstructions(insts) {
       if (fusedOp) {
         const a = insts[i];
         const b = insts[i + 1];
-        out.push({
+        const head = {
           opName: fusedOp,
           a: a.a,
           b: a.b,
@@ -416,8 +427,10 @@ function fuseBlockSuperinstructions(insts) {
           isDead: a.isDead && b.isDead,
           isDecoy: false,
           isFusedTail: false,
-        });
-        out.push({
+        };
+        if (typeof a.rawNum === 'number') head.rawNum = a.rawNum;
+
+        const tail = {
           opName: 'FUSED_TAIL',
           a: b.a,
           b: b.b,
@@ -426,7 +439,11 @@ function fuseBlockSuperinstructions(insts) {
           isDead: b.isDead,
           isDecoy: false,
           isFusedTail: true,
-        });
+        };
+        if (typeof b.rawNum === 'number') tail.rawNum = b.rawNum;
+
+        out.push(head);
+        out.push(tail);
         i += 2;
         continue;
       }
@@ -438,20 +455,21 @@ function fuseBlockSuperinstructions(insts) {
 }
 
 /**
- * Splits linear IR into basic blocks, fuses superinstructions, assigns VM banks,
- * shuffles blocks, converts unconditional jumps into vk-masked indirect jumps
- * (LOAD_PC_VK + JMP_REG) or vk-masked VM_SWITCH, wraps blocks with DECRYPT_BLK,
- * tags eligible instructions for single-instruction self-unpacking, and assigns
- * per-bank polymorphic opcode slots.
+ * Super-Flow Block Transformer:
+ * 1. Splits linear IR into basic blocks & fuses 12 superinstruction pairs.
+ * 2. Assigns each block a VM bank + unique per-block dynamic key (blockSalt -> blockVk2).
+ * 3. Encodes per-block LOADN_VK / FUSE_LOADN2 / VK_OPAQUE using (vk1 ^ blockVk2).
+ * 4. Converts all inter-block control flow into encrypted FLOW_GO + shuffled Jump Table (JT).
+ * 5. Wraps blocks with DECRYPT_BLK (vk1 ^ blockVk2) & tags eligible instructions for UNPACK_INST.
  */
 function transformBlocks(
   rawCode,
   buildLayout,
   stats,
+  protoKey,
   postPrologueVk,
   prologueLen,
   deadTailStartPc,
-  jmpReg,
 ) {
   const { vmBanks, profile } = buildLayout;
   const n = rawCode.length;
@@ -522,22 +540,67 @@ function transformBlocks(
       maxLoopDepth,
       isDead: allDead,
       vmIdx: 0,
+      blockSalt: 0,
+      blockVk2: 0,
     });
   }
 
-  // Assign VM banks per block (keep contiguous hot loops in a single random bank)
-  if (vmBanks.length > 1) {
-    let activeLoopBank = -1;
-    for (const blk of blocks) {
-      if (blk.maxLoopDepth > 0) {
-        if (activeLoopBank < 0) {
-          activeLoopBank = crypto.randomInt(0, vmBanks.length);
-        }
-        blk.vmIdx = activeLoopBank;
-      } else {
-        activeLoopBank = -1;
-        blk.vmIdx = crypto.randomInt(0, vmBanks.length);
+  // Assign VM bank & per-block dynamic key vk2 (contiguous hot loops share a loop-specific bank & vk2)
+  const initVk2 = initProtoVk(buildLayout.vKey2, protoKey, buildLayout.vk2InitMul);
+  let activeLoopBank = -1;
+  let activeLoopSalt = 0;
+  let activeLoopVk2 = 0;
+
+  for (const blk of blocks) {
+    if (blk.isPrologue) {
+      blk.vmIdx = vmBanks.length > 1 ? crypto.randomInt(0, vmBanks.length) : 0;
+      blk.blockSalt = 0;
+      blk.blockVk2 = initVk2;
+      activeLoopBank = -1;
+      continue;
+    }
+
+    if (blk.maxLoopDepth > 0) {
+      if (activeLoopBank < 0) {
+        activeLoopBank = vmBanks.length > 1 ? crypto.randomInt(0, vmBanks.length) : 0;
+        activeLoopSalt = crypto.randomInt(1000, 0x1fffffff);
+        activeLoopVk2 = stepVk(
+          postPrologueVk,
+          activeLoopSalt,
+          buildLayout.vk2StepMul,
+          buildLayout.vk2StepAdd,
+          buildLayout.vk2StepShift,
+        );
       }
+      blk.vmIdx = activeLoopBank;
+      blk.blockSalt = activeLoopSalt;
+      blk.blockVk2 = activeLoopVk2;
+    } else {
+      activeLoopBank = -1;
+      blk.vmIdx = vmBanks.length > 1 ? crypto.randomInt(0, vmBanks.length) : 0;
+      blk.blockSalt = crypto.randomInt(1000, 0x1fffffff);
+      blk.blockVk2 = stepVk(
+        postPrologueVk,
+        blk.blockSalt,
+        buildLayout.vk2StepMul,
+        buildLayout.vk2StepAdd,
+        buildLayout.vk2StepShift,
+      );
+    }
+  }
+
+  // Encode per-block vk-dependent instructions (LOADN_VK, FUSE_LOADN2, VK_OPAQUE)
+  for (const blk of blocks) {
+    const combinedVk = (postPrologueVk ^ blk.blockVk2) >>> 0;
+    for (const inst of blk.insts) {
+      if (typeof inst.rawNum === 'number') {
+        const bias = crypto.randomInt(100000000, 200000000);
+        inst.b = ((inst.rawNum + bias) ^ combinedVk) >>> 0;
+        inst.c = bias;
+      } else if (inst.isVkOpaque) {
+        inst.c = (combinedVk & inst.a) >>> 0;
+      }
+      inst.blockVk2 = blk.blockVk2;
     }
   }
 
@@ -550,118 +613,43 @@ function transformBlocks(
     }
   }
 
-  // Append fallthrough jumps, expand indirect computed jumps, and prepend DECRYPT_BLK
+  // Rewrite all JMPs & fallthroughs into Super-Flow FLOW_GO transitions, then wrap blocks with DECRYPT_BLK
   for (let pos = 0; pos < order.length; pos++) {
     const bIdx = order[pos];
     const blk = blocks[bIdx];
 
-    if (blk.fallsThrough) {
-      const targetBlk = blocks[blk.nextBlock];
-      if (blk.vmIdx !== targetBlk.vmIdx) {
-        blk.insts.push({
-          opName: 'VM_SWITCH',
-          a: 0,
-          b: 0,
-          c: 0,
-          targetVmIdx: targetBlk.vmIdx,
-          targetBlock: blk.nextBlock,
-          isResolvedTarget: true,
-          loopDepth: blk.maxLoopDepth,
-          isDead: blk.isDead,
-          isDecoy: false,
-          isFusedTail: false,
-        });
-        stats.instructions++;
-      } else {
-        const nextPlacedIdx = pos + 1 < order.length ? order[pos + 1] : -1;
-        if (nextPlacedIdx !== blk.nextBlock) {
-          blk.insts.push({
-            opName: 'JMP',
-            a: 0,
-            b: 0,
-            c: 0,
-            targetBlock: blk.nextBlock,
-            isResolvedTarget: true,
-            loopDepth: blk.maxLoopDepth,
-            isDead: blk.isDead,
-            isDecoy: false,
-            isFusedTail: false,
-          });
-          stats.instructions++;
-        }
-      }
-    }
-
-    // Resolve JMPs inside this block to cross-bank VM_SWITCH or indirect LOAD_PC_VK + JMP_REG
-    if (!blk.isPrologue && !blk.isDeadTail) {
-      const expanded = [];
+    if (!blk.isDeadTail) {
       for (const inst of blk.insts) {
         if (inst.opName === 'JMP') {
-          const tIdx = inst.isResolvedTarget
-            ? inst.targetBlock
-            : origStartPcToBlockIdx.has(inst.b)
-              ? origStartPcToBlockIdx.get(inst.b)
-              : -1;
-
-          if (tIdx >= 0 && blocks[tIdx].vmIdx !== blk.vmIdx) {
-            expanded.push({
-              opName: 'VM_SWITCH',
-              a: 0,
-              b: 0,
-              c: 0,
-              targetVmIdx: blocks[tIdx].vmIdx,
-              targetBlock: tIdx,
-              isResolvedTarget: true,
-              loopDepth: inst.loopDepth,
-              isDead: inst.isDead,
-              isDecoy: false,
-              isFusedTail: false,
-            });
-            continue;
-          }
-
-          if (
-            profile.enableIndirectJumps &&
-            crypto.randomInt(0, 100) < profile.indirectJumpChance
-          ) {
-            expanded.push({
-              opName: 'LOAD_PC_VK',
-              a: jmpReg,
-              b: 0,
-              c: 0,
-              targetBlock: tIdx,
-              isEndSentinel: tIdx < 0,
-              isIndirectPcLoad: true,
-              loopDepth: inst.loopDepth,
-              isDead: inst.isDead,
-              isDecoy: false,
-              isFusedTail: false,
-            });
-            expanded.push({
-              opName: 'JMP_REG',
-              a: jmpReg,
-              b: 0,
-              c: 0,
-              loopDepth: inst.loopDepth,
-              isDead: inst.isDead,
-              isDecoy: false,
-              isFusedTail: false,
-            });
-            stats.instructions++;
-            continue;
-          }
-
-          if (tIdx >= 0) {
-            inst.targetBlock = tIdx;
-            inst.isResolvedTarget = true;
-          }
+          const tIdx = origStartPcToBlockIdx.has(inst.b)
+            ? origStartPcToBlockIdx.get(inst.b)
+            : -1;
+          inst.opName = 'FLOW_GO';
+          inst.a = 0;
+          inst.b = 0;
+          inst.c = 0;
+          inst.flowTargetBlock = tIdx;
+          inst.blockVk2 = blk.blockVk2;
         }
-        expanded.push(inst);
       }
-      blk.insts = expanded;
     }
 
-    // Prepend self-modifying block decryptor (after indirect-jump expansion so length is exact)
+    if (blk.fallsThrough) {
+      blk.insts.push({
+        opName: 'FLOW_GO',
+        a: 0,
+        b: 0,
+        c: 0,
+        flowTargetBlock: blk.nextBlock,
+        blockVk2: blk.blockVk2,
+        loopDepth: blk.maxLoopDepth,
+        isDead: blk.isDead,
+        isDecoy: false,
+        isFusedTail: false,
+      });
+      stats.instructions++;
+    }
+
     if (
       profile.enableBlockEncrypt &&
       !blk.isPrologue &&
@@ -669,7 +657,7 @@ function transformBlocks(
       blk.insts.length >= profile.minBlockEncryptLen
     ) {
       const rawSeed = crypto.randomInt(0x1000, 0x1fffffff);
-      const maskedSeed = (rawSeed ^ postPrologueVk) >>> 0;
+      const maskedSeed = (rawSeed ^ postPrologueVk ^ blk.blockVk2) >>> 0;
       const encLen = blk.insts.length;
       blk.insts.unshift({
         opName: 'DECRYPT_BLK',
@@ -677,6 +665,7 @@ function transformBlocks(
         b: encLen,
         c: 0,
         encryptSeed: rawSeed,
+        blockVk2: blk.blockVk2,
         loopDepth: blk.maxLoopDepth,
         isDead: blk.isDead,
         isDecoy: false,
@@ -697,6 +686,7 @@ function transformBlocks(
       b: 0,
       c: 0,
       vmIdx: entryVmIdx,
+      blockVk2: initVk2,
       isSyntheticEntry: true,
       noUnpack: true,
       loopDepth: 0,
@@ -719,95 +709,165 @@ function transformBlocks(
     }
   }
 
-  function encodeIndirectPc(inst, targetPc) {
-    const bias = crypto.randomInt(100, 4000);
-    inst.b = ((targetPc + bias) ^ (postPrologueVk & 0xffffff)) >>> 0;
-    inst.c = bias;
-  }
-
-  function encodeVmSwitch(inst, targetPc) {
-    const stateId = vmBanks[inst.targetVmIdx].stateId;
-    const bias = crypto.randomInt(100, 4000);
-    inst.a = (stateId ^ (postPrologueVk & 1023)) >>> 0;
-    inst.b = ((targetPc + bias) ^ (postPrologueVk & 0xffffff)) >>> 0;
-    inst.c = bias;
-  }
-
   if (entryJmp) {
     entryJmp.b = blockNewStartPc[0];
   }
 
+  // Route conditional jumps & loop jumps through per-bank FLOW_GO trampolines
   const baseLen = newCode.length;
   const trampolineMap = new Map();
-  const endSentinelJumps = [];
+  const allFlowInsts = [];
 
   for (let i = 0; i < baseLen; i++) {
     const inst = newCode[i];
     if (inst.isSyntheticEntry) continue;
 
-    if (inst.isIndirectPcLoad) {
-      if (inst.isEndSentinel || inst.targetBlock < 0) {
-        endSentinelJumps.push(inst);
-      } else {
-        encodeIndirectPc(inst, blockNewStartPc[inst.targetBlock]);
-      }
-      continue;
-    }
-
-    if (inst.opName === 'VM_SWITCH') {
-      if (inst.targetBlock < 0) {
-        endSentinelJumps.push(inst);
-      } else {
-        encodeVmSwitch(inst, blockNewStartPc[inst.targetBlock]);
-      }
-      continue;
-    }
-
-    if (inst.isResolvedTarget) {
-      inst.b = blockNewStartPc[inst.targetBlock];
+    if (inst.opName === 'FLOW_GO') {
+      allFlowInsts.push(inst);
       continue;
     }
 
     if (JUMP_OPS.has(inst.opName)) {
-      if (origStartPcToBlockIdx.has(inst.b)) {
-        const tIdx = origStartPcToBlockIdx.get(inst.b);
+      const tIdx = origStartPcToBlockIdx.has(inst.b)
+        ? origStartPcToBlockIdx.get(inst.b)
+        : -1;
+
+      if (tIdx >= 0) {
         const tBlk = blocks[tIdx];
-        if (inst.vmIdx === tBlk.vmIdx) {
+        // Fast path: hot loop FORLOOP/FORGLOOP back-edge inside same bank & same vk2
+        if (
+          (inst.opName === 'FORLOOP' || inst.opName === 'FORGLOOP') &&
+          inst.vmIdx === tBlk.vmIdx &&
+          inst.blockVk2 === tBlk.blockVk2
+        ) {
           inst.b = blockNewStartPc[tIdx];
         } else {
           const tKey = `${inst.vmIdx}:${tIdx}`;
           if (!trampolineMap.has(tKey)) {
             const tramp = {
-              opName: 'VM_SWITCH',
+              opName: 'FLOW_GO',
               a: 0,
               b: 0,
               c: 0,
-              targetVmIdx: tBlk.vmIdx,
-              targetBlock: tIdx,
+              flowTargetBlock: tIdx,
               vmIdx: inst.vmIdx,
+              blockVk2: inst.blockVk2,
               loopDepth: inst.loopDepth,
               isDead: inst.isDead,
               isDecoy: false,
               isFusedTail: false,
             };
-            encodeVmSwitch(tramp, blockNewStartPc[tIdx]);
             newCode.push(tramp);
+            allFlowInsts.push(tramp);
             stats.instructions++;
             trampolineMap.set(tKey, newCode.length);
           }
           inst.b = trampolineMap.get(tKey);
         }
-      } else if (inst.b > n) {
-        endSentinelJumps.push(inst);
+      } else {
+        const tKey = `${inst.vmIdx}:END`;
+        if (!trampolineMap.has(tKey)) {
+          const tramp = {
+            opName: 'FLOW_GO',
+            a: 0,
+            b: 0,
+            c: 0,
+            flowTargetBlock: -1,
+            vmIdx: inst.vmIdx,
+            blockVk2: inst.blockVk2,
+            loopDepth: inst.loopDepth,
+            isDead: inst.isDead,
+            isDecoy: false,
+            isFusedTail: false,
+          };
+          newCode.push(tramp);
+          allFlowInsts.push(tramp);
+          stats.instructions++;
+          trampolineMap.set(tKey, newCode.length);
+        }
+        inst.b = trampolineMap.get(tKey);
       }
     }
   }
 
+  // Build shuffled encrypted Jump Table (JT) containing real targets + decoy targets
   const finalEndPc = newCode.length + 1;
-  for (const inst of endSentinelJumps) {
-    if (inst.isIndirectPcLoad) encodeIndirectPc(inst, finalEndPc);
-    else if (inst.opName === 'VM_SWITCH') encodeVmSwitch(inst, finalEndPc);
-    else inst.b = finalEndPc;
+  const endSalt = crypto.randomInt(1000, 0x1fffffff);
+  const endVk2 = stepVk(
+    postPrologueVk,
+    endSalt,
+    buildLayout.vk2StepMul,
+    buildLayout.vk2StepAdd,
+    buildLayout.vk2StepShift,
+  );
+
+  const jtRawEntries = [];
+  const blockToJtRawIdx = new Map();
+
+  function getOrAddJtEntry(tIdx) {
+    if (blockToJtRawIdx.has(tIdx)) return blockToJtRawIdx.get(tIdx);
+    const rawIdx = jtRawEntries.length;
+    if (tIdx >= 0) {
+      const tBlk = blocks[tIdx];
+      jtRawEntries.push({
+        stateId: vmBanks[tBlk.vmIdx].stateId,
+        targetPc: blockNewStartPc[tIdx],
+        targetSalt: tBlk.blockSalt,
+        targetVk2: tBlk.blockVk2,
+        isDecoy: false,
+      });
+    } else {
+      jtRawEntries.push({
+        stateId: vmBanks[entryVmIdx].stateId,
+        targetPc: finalEndPc,
+        targetSalt: endSalt,
+        targetVk2: endVk2,
+        isDecoy: false,
+      });
+    }
+    blockToJtRawIdx.set(tIdx, rawIdx);
+    return rawIdx;
+  }
+
+  for (const inst of allFlowInsts) {
+    inst.jtRawIdx = getOrAddJtEntry(inst.flowTargetBlock);
+  }
+
+  // Inject decoy JT entries so JT size & indices cannot be correlated 1:1 with real blocks
+  const decoyJtCount = profile.jtDecoyCount ?? 8;
+  for (let d = 0; d < decoyJtCount; d++) {
+    const randBank = vmBanks[crypto.randomInt(0, vmBanks.length)];
+    jtRawEntries.push({
+      stateId: randBank.stateId,
+      targetPc: crypto.randomInt(1, Math.max(2, finalEndPc)),
+      targetSalt: crypto.randomInt(1000, 0x1fffffff),
+      targetVk2: crypto.randomInt(1000, 0x1fffffff),
+      isDecoy: true,
+    });
+  }
+
+  // Shuffle JT physical indices
+  const jtOrder = jtRawEntries.map((_, idx) => idx);
+  for (let i = jtOrder.length - 1; i > 0; i--) {
+    const j = crypto.randomInt(0, i + 1);
+    [jtOrder[i], jtOrder[j]] = [jtOrder[j], jtOrder[i]];
+  }
+  const jt = new Array(jtRawEntries.length);
+  const rawToFinalJtIdx = new Array(jtRawEntries.length);
+  for (let newPos = 0; newPos < jtOrder.length; newPos++) {
+    const oldPos = jtOrder[newPos];
+    jt[newPos] = jtRawEntries[oldPos];
+    rawToFinalJtIdx[oldPos] = newPos + 1; // 1-based Lua index
+  }
+
+  // Patch every FLOW_GO instruction with (targetSalt, maskedJtIdx, bias)
+  for (const inst of allFlowInsts) {
+    const entry = jtRawEntries[inst.jtRawIdx];
+    const finalJtIdx = rawToFinalJtIdx[inst.jtRawIdx];
+    const bias = crypto.randomInt(100, 4000);
+    inst.a = entry.targetSalt;
+    inst.b = ((finalJtIdx + bias) ^ (entry.targetVk2 & 0xfffff)) >>> 0;
+    inst.c = bias;
   }
 
   // Assign per-bank polymorphic opcode slots, weights, and UNPACK_INST eligibility tags
@@ -843,7 +903,7 @@ function transformBlocks(
     }
   }
 
-  return { finalCode: newCode, entryVmIdx };
+  return { finalCode: newCode, entryVmIdx, jt };
 }
 
 export function compileChunkToBytecode(chunk, buildLayout) {
@@ -857,6 +917,8 @@ export function compileChunkToBytecode(chunk, buildLayout) {
     const bank = vmBanks[vmIdx];
     const protoKey = crypto.randomInt(1, 255);
     const postPrologueVk = initProtoVk(buildLayout.vKey, protoKey, buildLayout.vkInitMul);
+    const fakeVk2 = initProtoVk(buildLayout.vKey2, protoKey, buildLayout.vk2InitMul);
+    const combinedVk = (postPrologueVk ^ fakeVk2) >>> 0;
     const numParams = crypto.randomInt(1, 4);
     const maxReg = numParams + crypto.randomInt(5, 11);
     const consts = [];
@@ -882,6 +944,7 @@ export function compileChunkToBytecode(chunk, buildLayout) {
       stats.instructions++;
       code.push({
         vmIdx,
+        blockVk2: fakeVk2,
         slot: bank.pickSlot(opName, false),
         op: 0,
         opName,
@@ -917,11 +980,12 @@ export function compileChunkToBytecode(chunk, buildLayout) {
       else if (roll === 11) pushInst(pickRandom(['LOAD_GAME', 'LOAD_WS', 'LOAD_TASK', 'LOAD_MATH']), rA, 0, 0);
       else if (roll === 12) {
         const bias = crypto.randomInt(100000000, 200000000);
-        pushInst('LOADN_VK', rA, ((crypto.randomInt(1, 50000) + bias) ^ postPrologueVk) >>> 0, bias);
+        pushInst('LOADN_VK', rA, ((crypto.randomInt(1, 50000) + bias) ^ combinedVk) >>> 0, bias);
       } else {
         stats.instructions++;
         code.push({
           vmIdx,
+          blockVk2: fakeVk2,
           slot: pickRandom(bank.decoySlots),
           op: 0,
           opName: 'DECOY',
@@ -936,6 +1000,14 @@ export function compileChunkToBytecode(chunk, buildLayout) {
 
     pushInst('RETURN', 1, crypto.randomInt(0, 2), 0);
 
+    const fakeJt = Array.from({ length: crypto.randomInt(3, 8) }, () => ({
+      stateId: vmBanks[crypto.randomInt(0, vmBanks.length)].stateId,
+      targetPc: crypto.randomInt(1, code.length + 1),
+      targetSalt: crypto.randomInt(1000, 0x1fffffff),
+      targetVk2: fakeVk2,
+      isDecoy: true,
+    }));
+
     return {
       numParams,
       isVararg: crypto.randomInt(0, 2) === 1,
@@ -947,6 +1019,7 @@ export function compileChunkToBytecode(chunk, buildLayout) {
       code,
       upvalues: [],
       protos,
+      jt: fakeJt,
     };
   }
 
@@ -966,6 +1039,7 @@ export function compileChunkToBytecode(chunk, buildLayout) {
     let activeScope = null;
     let loopDepth = 0;
     let inDeadCode = false;
+    let slicedStringsCount = 0;
     const loopStack = [];
 
     function reserveMaxReg(r) {
@@ -1056,9 +1130,23 @@ export function compileChunkToBytecode(chunk, buildLayout) {
       return addBytesConst(Buffer.from(str, 'utf8'));
     }
 
-    function addLiteralConst(expr) {
+    function canSliceStringExpr(expr) {
+      return (
+        profile.enableStringSlice &&
+        loopDepth === 0 &&
+        !inDeadCode &&
+        slicedStringsCount < profile.maxSlicedStrings &&
+        expr &&
+        expr.type === 'StringLiteral' &&
+        expr.bytes.length >= 6 &&
+        expr.bytes.length <= 128
+      );
+    }
+
+    function addLiteralConst(expr, allowSliceSkip = false) {
       if (!expr) return null;
-      if (expr.type === 'ParenExpression') return addLiteralConst(expr.expression);
+      if (expr.type === 'ParenExpression') return addLiteralConst(expr.expression, allowSliceSkip);
+      if (allowSliceSkip && canSliceStringExpr(expr)) return null;
       const num = getConstNumber(expr);
       if (num !== null) return addNumConst(num);
       if (expr.type === 'StringLiteral') return addBytesConst(expr.bytes);
@@ -1073,9 +1161,9 @@ export function compileChunkToBytecode(chunk, buildLayout) {
       return addAsciiConst(pickRandom(DECOY_STRINGS));
     }
 
-    // Emit execution-path KEY_STEP prologue (executes strictly once at entry)
+    // Emit execution-path KEY_STEP prologue (executes strictly once at entry -> Block 0)
     let postPrologueVk = initProtoVk(buildLayout.vKey, protoKey, buildLayout.vkInitMul);
-    const keyStepCount = profile.keyStepCount ?? 0;
+    const keyStepCount = Math.max(1, profile.keyStepCount ?? 2);
     for (let ks = 0; ks < keyStepCount; ks++) {
       const salt = crypto.randomInt(1000, 0x1fffffff);
       emit('KEY_STEP', salt, 0, 0);
@@ -1098,9 +1186,8 @@ export function compileChunkToBytecode(chunk, buildLayout) {
         n >= -100000000 &&
         n <= 100000000
       ) {
-        const bias = crypto.randomInt(100000000, 200000000);
-        const encoded = ((n + bias) ^ postPrologueVk) >>> 0;
-        emit('LOADN_VK', destReg, encoded, bias);
+        const pc = emit('LOADN_VK', destReg, 0, 0);
+        code[pc - 1].rawNum = n;
       } else {
         emit('LOADK', destReg, addNumConst(n), 0);
       }
@@ -1131,7 +1218,7 @@ export function compileChunkToBytecode(chunk, buildLayout) {
       inDeadCode = prevDead;
     }
 
-    // Runtime vk-dependent opaque predicate (impossible to fold statically)
+    // Dual-key (vk1 ^ vk2) opaque predicate (patched per-block in transformBlocks)
     function emitOpaqueJunkBlock(fakeProtoIds) {
       const savedTop = regTop;
       const r1 = allocReg();
@@ -1140,8 +1227,8 @@ export function compileChunkToBytecode(chunk, buildLayout) {
       const r4 = allocReg();
 
       const mask = crypto.randomInt(0x111, 0xfff);
-      const expected = (postPrologueVk & mask) >>> 0;
-      const skipPc = emit('VK_OPAQUE', mask, 0, expected);
+      const skipPc = emit('VK_OPAQUE', mask, 0, 0);
+      code[skipPc - 1].isVkOpaque = true;
 
       emitJunkInstructions([r1, r2, r3, r4], randRange(profile.opaqueJunkRange), fakeProtoIds);
       patchJump(skipPc, currentPc());
@@ -1286,14 +1373,14 @@ export function compileChunkToBytecode(chunk, buildLayout) {
 
         const op = expr.operator;
         if (op === '==' || op === '~=') {
-          const rLit = addLiteralConst(expr.right);
+          const rLit = addLiteralConst(expr.right, false);
           if (rLit !== null) {
             const lReg = compileExprToReg(expr.left);
             falseJumps.push(emit(op === '==' ? 'EQKJMPF' : 'NEQKJMPF', lReg, 0, rLit));
             freeTo(baseTemp);
             return;
           }
-          const lLit = addLiteralConst(expr.left);
+          const lLit = addLiteralConst(expr.left, false);
           if (lLit !== null) {
             const rReg = compileExprToReg(expr.right);
             falseJumps.push(emit(op === '==' ? 'EQKJMPF' : 'NEQKJMPF', rReg, 0, lLit));
@@ -1408,8 +1495,23 @@ export function compileChunkToBytecode(chunk, buildLayout) {
           break;
 
         case 'StringLiteral': {
-          const k = addBytesConst(expr.bytes);
-          emit('LOADK', destReg, k, 0);
+          if (canSliceStringExpr(expr)) {
+            slicedStringsCount++;
+            const parts = sliceByteArray(expr.bytes);
+            const accReg = allocReg();
+            emit('LOADK', accReg, addBytesConst(parts[0]), 0);
+            for (let pi = 1; pi < parts.length; pi++) {
+              const pReg = allocReg();
+              emit('LOADK', pReg, addBytesConst(parts[pi]), 0);
+              emit('CONCAT', accReg, accReg, pReg);
+              freeTo(accReg + 1);
+            }
+            if (destReg !== accReg) emit('MOVE', destReg, accReg, 0);
+            freeTo(baseTemp);
+          } else {
+            const k = addBytesConst(expr.bytes);
+            emit('LOADK', destReg, k, 0);
+          }
           break;
         }
 
@@ -1756,7 +1858,7 @@ export function compileChunkToBytecode(chunk, buildLayout) {
               flushArrayBatch(false);
               if (f.type === 'TableNamedKey') {
                 const k = addAsciiConst(f.key);
-                const litK = addLiteralConst(f.value);
+                const litK = addLiteralConst(f.value, true);
                 if (litK !== null) {
                   emit('SETFIELDK', tblReg, k, litK);
                 } else {
@@ -1989,7 +2091,7 @@ export function compileChunkToBytecode(chunk, buildLayout) {
             if (t.type === 'MemberExpression') {
               const objReg = compileExprToReg(t.base);
               const k = addAsciiConst(t.property);
-              const litK = addLiteralConst(val);
+              const litK = addLiteralConst(val, true);
               if (litK !== null) {
                 emit('SETFIELDK', objReg, k, litK);
               } else {
@@ -2380,18 +2482,14 @@ export function compileChunkToBytecode(chunk, buildLayout) {
       }
     }
 
-    // Dedicated scratch register strictly above all user registers for indirect JMP_REG
-    const jmpReg = maxReg + 1;
-    maxReg = jmpReg;
-
-    const { finalCode, entryVmIdx } = transformBlocks(
+    const { finalCode, entryVmIdx, jt } = transformBlocks(
       code,
       buildLayout,
       stats,
+      protoKey,
       postPrologueVk,
       prologueLen,
       deadTailStartPc,
-      jmpReg,
     );
 
     return {
@@ -2405,6 +2503,7 @@ export function compileChunkToBytecode(chunk, buildLayout) {
       code: finalCode,
       upvalues,
       protos,
+      jt,
     };
   }
 
