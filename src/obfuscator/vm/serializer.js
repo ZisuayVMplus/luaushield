@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { xorshift29 } from './opcodes.js';
+import { stepStreamCipher } from './opcodes.js';
 
 // Expected Luau debug.info(cFn, "s") signature for "[C]" (bytes 91, 67, 93 + length 3 << 24)
 const C_CLOSURE_SIG = ((91 * 65536 + 67 * 256 + 93) ^ (3 << 24)) >>> 0;
@@ -99,6 +99,7 @@ function computeArxIntegrityHash(bytes, buildLayout, rng) {
     arxShift2,
     arxFinalWord,
     arxFallback,
+    arxByteStep,
     hookA,
     hookB,
     hookToken,
@@ -113,7 +114,7 @@ function computeArxIntegrityHash(bytes, buildLayout, rng) {
 
   let h = arxSeed >>> 0;
   for (let i = 0; i < bytes.length; i++) {
-    const mixedByte = (bytes[i] + ((i * 13) & 0xff)) & 0xff;
+    const mixedByte = (bytes[i] + ((i * arxByteStep) & 0xff)) & 0xff;
     h = (h ^ mixedByte) >>> 0;
     h = (h * arxMul) % 4294967296;
     h = (h + arxAdd) % 4294967296;
@@ -142,18 +143,40 @@ function computeArxIntegrityHash(bytes, buildLayout, rng) {
 
 export function serializeAndEncryptBytecode(mainProto, buildLayout) {
   const rng = createFastRng();
-  const { tags, vmBanks, colOff, colSign } = buildLayout;
+  const { tags, vmBanks, colOff, colSign, blkCipher, strCipher, blobCipher } = buildLayout;
 
+  // Per-build masks for UNPACK_INST, Encrypted Jump Table, rolling offsets & metadata fold
   const unpackMaskA = rng.int(0x100000, 0x0fffffff);
   const unpackMaskB = rng.int(0x1000, 0xfffff);
   const unpackMaskC = rng.int(0x1000, 0xfffff);
   const jtMask = rng.int(0x100000, 0x3fffffff);
   const jtStep = 2 * rng.int(100, 50000) + 1;
+
+  const rMod1 = 2 * rng.int(37, 98) + 1;
+  const rMod2 = 2 * rng.int(27, 74) + 1;
+  const rMod3 = 2 * rng.int(23, 68) + 1;
+  const rMul2 = 2 * rng.int(1, 4) + 1;
+  const rMul3 = 2 * rng.int(2, 6) + 1;
+
+  const pTagM1 = 2 * rng.int(16384, 65530) + 1;
+  const pTagM2 = 2 * rng.int(100, 500) + 1;
+  const pTagM3 = 2 * rng.int(7, 61) + 1;
+  const pTagM4 = 2 * rng.int(11, 97) + 1;
+
   buildLayout.unpackMaskA = unpackMaskA;
   buildLayout.unpackMaskB = unpackMaskB;
   buildLayout.unpackMaskC = unpackMaskC;
   buildLayout.jtMask = jtMask;
   buildLayout.jtStep = jtStep;
+  buildLayout.rMod1 = rMod1;
+  buildLayout.rMod2 = rMod2;
+  buildLayout.rMod3 = rMod3;
+  buildLayout.rMul2 = rMul2;
+  buildLayout.rMul3 = rMul3;
+  buildLayout.pTagM1 = pTagM1;
+  buildLayout.pTagM2 = pTagM2;
+  buildLayout.pTagM3 = pTagM3;
+  buildLayout.pTagM4 = pTagM4;
 
   // Dedicated 256-byte S-Box shared by String Vault & Lazy Child-Proto Blobs
   const strSboxSeed = rng.int(0x100000, 0x7fffffff);
@@ -176,11 +199,11 @@ export function serializeAndEncryptBytecode(mainProto, buildLayout) {
 
   function encryptChildBlobInPlace(childBuf, parentVk1, blobSalt) {
     let k = ((buildLayout.vKey ^ buildLayout.vKey2 ^ parentVk1 ^ blobSalt) & 0x1fffffff) >>> 0;
-    if (k === 0) k = 246813579;
+    if (k === 0) k = blobCipher.fallback;
     let prev = (blobSalt ^ (parentVk1 & 0xff) ^ (buildLayout.vKey & 0xff)) & 0xff;
     for (let j = 0; j < childBuf.length; j++) {
-      k = xorshift29(k);
-      const ks = ((k & 0xff) ^ ((k >>> 8) & 0xff) ^ prev) & 0xff;
+      k = stepStreamCipher(k, blobCipher);
+      const ks = ((k & 0xff) ^ ((k >>> blobCipher.keyShift) & 0xff) ^ prev) & 0xff;
       const enc = strSbox[childBuf[j]] ^ ks;
       childBuf[j] = enc;
       prev = enc;
@@ -228,15 +251,16 @@ export function serializeAndEncryptBytecode(mainProto, buildLayout) {
             const salt = rng.int(1000, 0xfffff);
 
             const baseSeed =
-              (buildLayout.strKey + protoKey * 257 + ci * buildLayout.strIdxStep) % 536870912;
+              (buildLayout.strKey + protoKey * strCipher.pkMul + ci * buildLayout.strIdxStep) %
+              536870912;
             let k = ((baseSeed ^ protoVk ^ salt) & 0x1fffffff) >>> 0;
-            if (k === 0) k = 135792468;
+            if (k === 0) k = strCipher.fallback;
             let prev = (salt ^ protoKey ^ (protoVk & 0xff)) & 0xff;
 
             vault.ensure(len + 6);
             for (let j = 0; j < len; j++) {
-              k = xorshift29(k);
-              const ks = ((k & 0xff) ^ ((k >>> 8) & 0xff) ^ prev) & 0xff;
+              k = stepStreamCipher(k, strCipher);
+              const ks = ((k & 0xff) ^ ((k >>> strCipher.keyShift) & 0xff) ^ prev) & 0xff;
               const enc = strSbox[c.bytes[j]] ^ ks;
               vault.buf[vault.len++] = enc;
               prev = enc;
@@ -331,14 +355,14 @@ export function serializeAndEncryptBytecode(mainProto, buildLayout) {
           colsFlat[base + bank.colPerm[3]] = phys[2];
         }
 
-        // Pass 2: Apply per-block self-modifying encryption for every DECRYPT_BLK header
+        // Pass 2: Per-block self-modifying encryption via polymorphic blkCipher
         for (let idx = 0; idx < codeLen; idx++) {
           const inst = proto.code[idx];
           if (inst.opName === 'DECRYPT_BLK' && typeof inst.encryptSeed === 'number') {
             let k = inst.encryptSeed >>> 0;
             const encLen = inst.b;
             for (let step = 1; step <= encLen; step++) {
-              k = xorshift29(k);
+              k = stepStreamCipher(k, blkCipher);
               const tBase = (idx + step) * 4;
               colsFlat[tBase] += k & 255;
               colsFlat[tBase + 1] -= (k >>> 7) & 255;
@@ -348,13 +372,13 @@ export function serializeAndEncryptBytecode(mainProto, buildLayout) {
           }
         }
 
-        // Pass 3: Serialize all 4 columns symmetrically with static rolling offsets
+        // Pass 3: Serialize all 4 columns symmetrically with randomized rolling moduli
         for (let idx = 0; idx < codeLen; idx++) {
           const pc = idx + 1;
           const base = idx * 4;
-          const rOff = (pc * buildLayout.argStep + protoKey) % 127;
-          const rOff2 = (rOff * 3) % 97;
-          const rOff3 = (rOff * 5) % 89;
+          const rOff = (pc * buildLayout.argStep + protoKey) % rMod1;
+          const rOff2 = (rOff * rMul2) % rMod2;
+          const rOff3 = (rOff * rMul3) % rMod3;
 
           w.writeVarInt(colsFlat[base] + colOff[0] + colSign[0] * (buildLayout.argKey + rOff));
           w.writeVarInt(colsFlat[base + 1] + colOff[1] + colSign[1] * (buildLayout.argKey + rOff));
@@ -387,11 +411,11 @@ export function serializeAndEncryptBytecode(mainProto, buildLayout) {
 
     if (isRoot) {
       const pTag =
-        (protoKey * 65537 +
-          proto.code.length * 257 +
-          proto.maxReg * 17 +
+        (protoKey * pTagM1 +
+          proto.code.length * pTagM2 +
+          proto.maxReg * pTagM3 +
           proto.numParams +
-          jtList.length * 31) %
+          jtList.length * pTagM4) %
         4294967296;
       protoMix = (protoMix ^ pTag) >>> 0;
       protoMix = (protoMix * protoMixMul) % 4294967296;
@@ -458,7 +482,6 @@ export function serializeAndEncryptBytecode(mainProto, buildLayout) {
     prev = cipherByte;
   }
 
-  // Return exact raw binary stream (1:1 latin1) for direct Luau buffer loading (zero Base85)
   buildLayout.macroDict = {};
   return bytes.toString('latin1');
 }
