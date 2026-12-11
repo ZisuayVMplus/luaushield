@@ -190,7 +190,6 @@ export const VM_DENSITY_PROFILES = Object.freeze({
     maxSlicedStrings: 35,
     keyStepCount: 2,
     enableSuperinst: true,
-    enableMacroCompress: true,
   }),
   heavy: Object.freeze({
     id: 'heavy',
@@ -224,7 +223,6 @@ export const VM_DENSITY_PROFILES = Object.freeze({
     maxSlicedStrings: 65,
     keyStepCount: 2,
     enableSuperinst: true,
-    enableMacroCompress: true,
   }),
   max: Object.freeze({
     id: 'max',
@@ -258,7 +256,6 @@ export const VM_DENSITY_PROFILES = Object.freeze({
     maxSlicedStrings: 110,
     keyStepCount: 3,
     enableSuperinst: true,
-    enableMacroCompress: true,
   }),
 });
 
@@ -272,16 +269,6 @@ export function normalizeVmDensity(raw) {
   return 'heavy';
 }
 
-// 85 Lua-safe printable ASCII codes (33..126 excluding ", ', [, \, ], `, {, |, })
-// Guaranteed safe inside both [==[...]==] long strings and "..." strings
-const B85_EXCLUDED = new Set([34, 39, 91, 92, 93, 96, 123, 124, 125]);
-export const STD_B85_CODES = Object.freeze(
-  Array.from({ length: 94 }, (_, i) => i + 33).filter((c) => !B85_EXCLUDED.has(c)),
-);
-
-// 6 disjoint printable ASCII tokens for dictionary/macro compression over Base85
-export const MACRO_TOKENS = Object.freeze([' ', "'", '`', '{', '|', '}']);
-
 function shuffleArray(arr) {
   const copy = [...arr];
   for (let i = copy.length - 1; i > 0; i--) {
@@ -289,22 +276,6 @@ function shuffleArray(arr) {
     [copy[i], copy[j]] = [copy[j], copy[i]];
   }
   return copy;
-}
-
-/**
- * Deterministically shuffles STD_B85_CODES via safe 53-bit LCG (reconstructed in Luau with zero static table).
- */
-function deriveB85Alphabet(seed, mul, inc) {
-  const arr = [...STD_B85_CODES];
-  let s = seed >>> 0;
-  for (let i = 84; i >= 1; i--) {
-    s = (s * mul + inc) % 4294967296;
-    const j = s % (i + 1);
-    const tmp = arr[i];
-    arr[i] = arr[j];
-    arr[j] = tmp;
-  }
-  return String.fromCharCode(...arr);
 }
 
 /**
@@ -321,7 +292,46 @@ function deriveRc4Key(seed, mul, inc) {
 }
 
 /**
- * 29-bit xorshift PRNG (bit-for-bit identical in JS and Luau bit32).
+ * Generates an independent per-build 29-bit ARX-LCG stream cipher configuration.
+ * Exact 53-bit float64 arithmetic guarantees bit-for-bit identical output in JS and Luau.
+ */
+function createStreamCipherConfig() {
+  return {
+    mode: crypto.randomInt(0, 3),
+    mul: 2 * crypto.randomInt(32768, 524280) + 1, // < 2^20 -> 2^29 * 2^20 = 2^49 << 2^53
+    add: 2 * crypto.randomInt(0x10000, 0x0ffffff0) + 1,
+    sh1: crypto.randomInt(5, 12),
+    sh2: crypto.randomInt(12, 19),
+    keyShift: crypto.randomInt(5, 17),
+    fallback: crypto.randomInt(0x1000000, 0x1ffffff0),
+    pkMul: 2 * crypto.randomInt(64, 1020) + 1,
+  };
+}
+
+/**
+ * Polymorphic 29-bit stream mixer (replaces fixed 13/13/14 xorshift signature).
+ */
+export function stepStreamCipher(k, cfg) {
+  let x = k & 0x1fffffff;
+  if (cfg.mode === 0) {
+    x = (x * cfg.mul + cfg.add) % 536870912;
+    x = (x ^ (x >>> cfg.sh1)) & 0x1fffffff;
+    x = (x ^ ((x << cfg.sh2) >>> 0)) & 0x1fffffff;
+  } else if (cfg.mode === 1) {
+    x = (x ^ ((x << cfg.sh1) >>> 0)) & 0x1fffffff;
+    x = (x * cfg.mul + cfg.add) % 536870912;
+    x = (x ^ (x >>> cfg.sh2)) & 0x1fffffff;
+  } else {
+    x = (x + cfg.add) % 536870912;
+    x = (x ^ (x >>> cfg.sh1)) & 0x1fffffff;
+    x = (x * cfg.mul) % 536870912;
+    x = (x ^ ((x << cfg.sh2) >>> 0)) & 0x1fffffff;
+  }
+  return x >>> 0;
+}
+
+/**
+ * Legacy 29-bit xorshift PRNG retained for backwards compatibility.
  */
 export function xorshift29(k) {
   let x = k & 0x1fffffff;
@@ -448,22 +458,11 @@ export function createBuildLayout(rawDensity = 'heavy') {
     bank.colPerm = [opCol, rest[0], rest[1], rest[2]];
   });
 
-  // Procedural Base85 alphabet & RC4 key (zero static alpha/rc4k tables in output)
-  const alphaSeed = crypto.randomInt(100000, 0x7fffffff);
-  const alphaMul = 4 * crypto.randomInt(25000, 240000) + 1;
-  const alphaInc = 2 * crypto.randomInt(5000, 490000) + 1;
-  const b85Alphabet = deriveB85Alphabet(alphaSeed, alphaMul, alphaInc);
-
+  // Procedural RC4 key (zero static key table in output)
   const rc4Seed = crypto.randomInt(100000, 0x7fffffff);
   const rc4Mul = 4 * crypto.randomInt(25000, 240000) + 1;
   const rc4Inc = 2 * crypto.randomInt(5000, 490000) + 1;
   const rc4Key = deriveRc4Key(rc4Seed, rc4Mul, rc4Inc);
-
-  // Random 4-char prefix prepended to the [==[...]==] payload stream
-  let payloadPrefix = '';
-  for (let i = 0; i < 4; i++) {
-    payloadPrefix += b85Alphabet[crypto.randomInt(0, b85Alphabet.length)];
-  }
 
   const tagPool = shuffleArray(Array.from({ length: 230 }, (_, i) => i + 15));
   const tags = {
@@ -477,6 +476,7 @@ export function createBuildLayout(rawDensity = 'heavy') {
   const headerOrder = shuffleArray(['numParams', 'isVararg', 'maxReg', 'protoKey', 'entryVm']);
   const sectionOrder = shuffleArray(['consts', 'code', 'upvalues', 'protos', 'jt']);
 
+  // Randomized proto table capacity (21..28) so prototype structure size varies every build
   const slotNames = [
     'numParams',
     'isVararg',
@@ -498,11 +498,17 @@ export function createBuildLayout(rawDensity = 'heavy') {
     'blob',
     'blobSalt',
   ];
-  const slotIndices = shuffleArray(slotNames.map((_, i) => i + 1));
+  const protoSlotCap = crypto.randomInt(21, 29);
+  const slotIndices = shuffleArray(Array.from({ length: protoSlotCap }, (_, i) => i + 1));
   const protoSlots = {};
   slotNames.forEach((n, i) => {
     protoSlots[n] = slotIndices[i];
   });
+
+  // 3 independent polymorphic per-build stream cipher configs (eliminates fixed 13/13/14 signature)
+  const blkCipher = createStreamCipherConfig();
+  const strCipher = createStreamCipherConfig();
+  const blobCipher = createStreamCipherConfig();
 
   // Safe 53-bit integer LCG for Payload S-Box & dedicated String Vault S-Box
   const sboxSeed = crypto.randomInt(100000, 0x7fffffff);
@@ -519,6 +525,7 @@ export function createBuildLayout(rawDensity = 'heavy') {
   const arxShift2 = crypto.randomInt(7, 18);
   const arxFinalWord = crypto.randomInt(0x100000, 0x7fffffff);
   const arxFallback = crypto.randomInt(0x100000, 0x7fffffff);
+  const arxByteStep = 2 * crypto.randomInt(5, 117) + 1;
 
   // Dual 29-bit Execution-Path Dynamic Keys (vk1 = proto key, vk2 = per-block rolling key)
   const vKey = crypto.randomInt(0x100000, 0x1fffffff);
@@ -546,21 +553,18 @@ export function createBuildLayout(rawDensity = 'heavy') {
     opAliases: vmBanks[0].opAliases,
     decoySlots: vmBanks[0].decoySlots,
     pickSlot: vmBanks[0].pickSlot,
-    alphaSeed,
-    alphaMul,
-    alphaInc,
-    b85Alphabet,
     rc4Seed,
     rc4Mul,
     rc4Inc,
     rc4Key,
-    payloadPrefix,
-    macroTokens: MACRO_TOKENS,
-    macroDict: {},
     tags,
     headerOrder,
     sectionOrder,
     protoSlots,
+    protoSlotCap,
+    blkCipher,
+    strCipher,
+    blobCipher,
     sboxSeed,
     sboxMul,
     sboxInc,
@@ -573,6 +577,7 @@ export function createBuildLayout(rawDensity = 'heavy') {
     arxShift2,
     arxFinalWord,
     arxFallback,
+    arxByteStep,
     vKey,
     storedVKey: 0,
     vkInitMul,
