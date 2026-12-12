@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import { encodeBase85 } from './serializer.js';
 
-const DEFAULT_WATERMARK = '--// Protected by Janangkan v2.9';
+const DEFAULT_WATERMARK = '--// Protected by Janangkan';
 const DEFAULT_ERROR_TAG = 'LSH';
 
 const C_CLOSURE_SIG = ((91 * 65536 + 67 * 256 + 93) ^ (3 << 24)) >>> 0;
@@ -165,10 +165,6 @@ function stripSemicolons(code) {
   return out.join('');
 }
 
-/**
- * Custom 4-Lane Pure-Arithmetic Stream Cipher + CBC for API Manifest (zero RC4, zero bit32).
- * Keyed by (apiSeed + payloadFingerprintHash) % 2^32, then Base85-encoded & split into 3 chunks.
- */
 function buildPayloadCoupledManifest(entries, b85Alpha, mHash, rng) {
   const apiSeed = rng.int(100000, 0x7fffffff);
   const apiMul1 = 2 * rng.int(32768, 262140) + 1;
@@ -258,7 +254,6 @@ export function buildLuauVmWrapper(encryptedRaw, buildLayout, options = {}) {
   const fc = buildLayout.fetchCfg;
   const oc = buildLayout.outerCipher;
   const signedSub = (n) => (n >= 0 ? `-${n}` : `+${-n}`);
-  const fwdOp = (s) => (s === 1 ? '+' : '-');
   const invOp = (s) => (s === 1 ? '-' : '+');
 
   // Slice encrypted bytecode into Base85 chunks distributed across 4 CFF staging states
@@ -285,41 +280,12 @@ export function buildLuauVmWrapper(encryptedRaw, buildLayout, options = {}) {
     }
   }
 
+  // Manifest now holds ONLY Roblox globals + hidden strings + decoy APIs (Core C-APIs captured directly)
   const slotPool = shuffleArray(Array.from({ length: 240 }, (_, i) => i + 1), rng);
   let slotCursor = 0;
   const nextSlot = () => slotPool[slotCursor++];
 
   const AK = {
-    bxor: nextSlot(),
-    band: nextSlot(),
-    rshift: nextSlot(),
-    lshift: nextSlot(),
-    lrotate: nextSlot(),
-    bcreate: nextSlot(),
-    breadu8: nextSlot(),
-    bwriteu8: nextSlot(),
-    bwriteu32: nextSlot(),
-    breadf64: nextSlot(),
-    bfill: nextSlot(),
-    bcopy: nextSlot(),
-    blen: nextSlot(),
-    breadstr: nextSlot(),
-    tunpack: nextSlot(),
-    tpack: nextSlot(),
-    tcreate: nextSlot(),
-    tclear: nextSlot(),
-    mfloor: nextSlot(),
-    schar: nextSlot(),
-    sbyte: nextSlot(),
-    sgsub: nextSlot(),
-    tonum: nextSlot(),
-    tostr: nextSlot(),
-    type: nextSlot(),
-    getmt: nextSlot(),
-    next: nextSlot(),
-    pcall: nextSlot(),
-    error: nextSlot(),
-    dbgInfo: nextSlot(),
     gGame: nextSlot(),
     gWs: nextSlot(),
     gInst: nextSlot(),
@@ -338,9 +304,8 @@ export function buildLuauVmWrapper(encryptedRaw, buildLayout, options = {}) {
     sCall: nextSlot(),
     sErrPat: nextSlot(),
     sErrTag: nextSlot(),
-    dBor: nextSlot(),
-    dBnot: nextSlot(),
-    dRrot: nextSlot(),
+    sWeakK: nextSlot(),
+    sUdata: nextSlot(),
   };
 
   const errorTag =
@@ -349,36 +314,6 @@ export function buildLuauVmWrapper(encryptedRaw, buildLayout, options = {}) {
       : DEFAULT_ERROR_TAG;
 
   const manifestSpecs = [
-    { kind: 'lib', slot: AK.bxor, lib: 'bit32', fn: 'bxor' },
-    { kind: 'lib', slot: AK.band, lib: 'bit32', fn: 'band' },
-    { kind: 'lib', slot: AK.rshift, lib: 'bit32', fn: 'rshift' },
-    { kind: 'lib', slot: AK.lshift, lib: 'bit32', fn: 'lshift' },
-    { kind: 'lib', slot: AK.lrotate, lib: 'bit32', fn: 'lrotate' },
-    { kind: 'lib', slot: AK.bcreate, lib: 'buffer', fn: 'create' },
-    { kind: 'lib', slot: AK.breadu8, lib: 'buffer', fn: 'readu8' },
-    { kind: 'lib', slot: AK.bwriteu8, lib: 'buffer', fn: 'writeu8' },
-    { kind: 'lib', slot: AK.bwriteu32, lib: 'buffer', fn: 'writeu32' },
-    { kind: 'lib', slot: AK.breadf64, lib: 'buffer', fn: 'readf64' },
-    { kind: 'lib', slot: AK.bfill, lib: 'buffer', fn: 'fill' },
-    { kind: 'lib', slot: AK.bcopy, lib: 'buffer', fn: 'copy' },
-    { kind: 'lib', slot: AK.blen, lib: 'buffer', fn: 'len' },
-    { kind: 'lib', slot: AK.breadstr, lib: 'buffer', fn: 'readstring' },
-    { kind: 'lib', slot: AK.tunpack, lib: 'table', fn: 'unpack' },
-    { kind: 'lib', slot: AK.tpack, lib: 'table', fn: 'pack' },
-    { kind: 'lib', slot: AK.tcreate, lib: 'table', fn: 'create' },
-    { kind: 'lib', slot: AK.tclear, lib: 'table', fn: 'clear' },
-    { kind: 'lib', slot: AK.mfloor, lib: 'math', fn: 'floor' },
-    { kind: 'lib', slot: AK.schar, lib: 'string', fn: 'char' },
-    { kind: 'lib', slot: AK.sbyte, lib: 'string', fn: 'byte' },
-    { kind: 'lib', slot: AK.sgsub, lib: 'string', fn: 'gsub' },
-    { kind: 'lib', slot: AK.dbgInfo, lib: 'debug', fn: 'info' },
-    { kind: 'global', slot: AK.tonum, name: 'tonumber' },
-    { kind: 'global', slot: AK.tostr, name: 'tostring' },
-    { kind: 'global', slot: AK.type, name: 'type' },
-    { kind: 'global', slot: AK.getmt, name: 'getmetatable' },
-    { kind: 'global', slot: AK.next, name: 'next' },
-    { kind: 'global', slot: AK.pcall, name: 'pcall' },
-    { kind: 'global', slot: AK.error, name: 'error' },
     { kind: 'global', slot: AK.gGame, name: 'game' },
     { kind: 'global', slot: AK.gWs, name: 'workspace' },
     { kind: 'global', slot: AK.gInst, name: 'Instance' },
@@ -397,9 +332,8 @@ export function buildLuauVmWrapper(encryptedRaw, buildLayout, options = {}) {
     { kind: 'str', slot: AK.sCall, value: '__call' },
     { kind: 'str', slot: AK.sErrPat, value: '^.-:%d+:%s*' },
     { kind: 'str', slot: AK.sErrTag, value: `[${errorTag}]: ` },
-    { kind: 'lib', slot: AK.dBor, lib: 'bit32', fn: 'bor' },
-    { kind: 'lib', slot: AK.dBnot, lib: 'bit32', fn: 'bnot' },
-    { kind: 'lib', slot: AK.dRrot, lib: 'bit32', fn: 'rrotate' },
+    { kind: 'str', slot: AK.sWeakK, value: 'k' },
+    { kind: 'str', slot: AK.sUdata, value: 'userdata' },
   ];
 
   const extraDecoySpecs = [
@@ -407,21 +341,10 @@ export function buildLuauVmWrapper(encryptedRaw, buildLayout, options = {}) {
     { kind: 'lib', lib: 'bit32', fn: 'countrz' },
     { kind: 'lib', lib: 'buffer', fn: 'fromstring' },
     { kind: 'lib', lib: 'buffer', fn: 'tostring' },
-    { kind: 'lib', lib: 'buffer', fn: 'readu16' },
-    { kind: 'lib', lib: 'buffer', fn: 'writeu16' },
-    { kind: 'lib', lib: 'buffer', fn: 'readu32' },
-    { kind: 'lib', lib: 'buffer', fn: 'writestring' },
-    { kind: 'lib', lib: 'buffer', fn: 'readf32' },
-    { kind: 'lib', lib: 'buffer', fn: 'writef32' },
     { kind: 'lib', lib: 'table', fn: 'move' },
     { kind: 'lib', lib: 'table', fn: 'insert' },
-    { kind: 'lib', lib: 'table', fn: 'concat' },
     { kind: 'lib', lib: 'string', fn: 'match' },
-    { kind: 'lib', lib: 'string', fn: 'find' },
     { kind: 'lib', lib: 'string', fn: 'format' },
-    { kind: 'lib', lib: 'coroutine', fn: 'create' },
-    { kind: 'lib', lib: 'coroutine', fn: 'resume' },
-    { kind: 'lib', lib: 'coroutine', fn: 'yield' },
     { kind: 'global', name: 'pairs' },
     { kind: 'global', name: 'ipairs' },
     { kind: 'global', name: 'xpcall' },
@@ -429,7 +352,7 @@ export function buildLuauVmWrapper(encryptedRaw, buildLayout, options = {}) {
     { kind: 'global', name: 'rawget' },
     { kind: 'global', name: 'rawset' },
   ];
-  for (const d of shuffleArray(extraDecoySpecs, rng).slice(0, 22)) {
+  for (const d of shuffleArray(extraDecoySpecs, rng).slice(0, 12)) {
     manifestSpecs.push({ ...d, slot: nextSlot() });
   }
 
@@ -451,27 +374,28 @@ export function buildLuauVmWrapper(encryptedRaw, buildLayout, options = {}) {
   const U = {
     env: op(),
     bxor: op(), band: op(), rshift: op(), lshift: op(), lrotate: op(),
+    dBor: op(), dBnot: op(), dRrot: op(),
     bcreate: op(), breadu8: op(), bwriteu8: op(), bwriteu32: op(), breadf64: op(),
     bfill: op(), bcopy: op(), blen: op(), breadstr: op(),
     tunpack: op(), tpack: op(), tcreate: op(), tclear: op(),
-    mfloor: op(), schar: op(), sbyte: op(), sgsub: op(),
-    tonum: op(), tostr: op(), type: op(), getmt: op(),
-    next: op(), pcall: op(), error: op(), dbgInfo: op(),
+    schar: op(), sbyte: op(), sgsub: op(),
+    tonum: op(), tostr: op(), type: op(), getmt: op(), setmt: op(),
+    next: op(), pcall: op(), error: op(), dbgInfo: op(), coRun: op(),
     gGame: op(), gWs: op(), gInst: op(), gV3: op(), gCf: op(),
     gC3: op(), gU2: op(), gTi: op(), gEnum: op(), gTask: op(),
     gMath: op(), gStr: op(), gBit32: op(), gTbl: op(),
-    sIter: op(), sCall: op(), sErrPat: op(), sErrTag: op(),
-    dBor: op(), dBnot: op(), dRrot: op(),
+    sIter: op(), sCall: op(), sErrPat: op(), sErrTag: op(), sWeakK: op(), sUdata: op(),
     kDispMask: op(), kArgKey: op(), kStrKey: op(),
     kVKey: op(), kVKey2: op(), kStrInvSbox: op(),
-    kPmix: op(), kMain: op(), kProtoCache: op(),
+    kPmix: op(), kMain: op(), kProtoCache: op(), kThreadGuard: op(),
+    cProbes: op(), sS: op(),
     fnCore: op(), fnVm: op(),
   };
   const B = {
-    bSb: op(), bSc: op(), bMap: op(), bSlices: op(), bMHash: op(),
+    bMap: op(), bSlices: op(), bMHash: op(),
     bM1: op(), bM2: op(), bM3: op(),
     bBytes: op(), bRawLen: op(), bSbox: op(), bInvSbox: op(),
-    bOuter: op(), bHash: op(), bSchar: op(), bStrSeed: op(), bDecoyAcc: op(),
+    bOuter: op(), bHash: op(), bStrSeed: op(), bDecoyAcc: op(),
     cSt: op(), c1: op(), c2: op(), c3: op(), c4: op(), c5: op(), c6: op(), cI: op(), cJ: op(),
     p1: op(), p2: op(), p3: op(),
   };
@@ -486,7 +410,58 @@ export function buildLuauVmWrapper(encryptedRaw, buildLayout, options = {}) {
   const sigMask = rng.int(0x100000, 0x7fffffff);
   const sigEnc = (C_CLOSURE_SIG ^ sigMask) >>> 0;
 
-  // 1) Unified Core Dispatcher (Bytecode Deserializer + 4-Mode Scrambled Vault for Strings & Float64 + Error Masking + Decoys)
+  // Shared proto deserializer body generator (used inline for Root in CFF + separately for Child in fnCore)
+  function buildDeserializeBody(bufVar, isRoot, pAlloc) {
+    const pos = pAlloc(), rV = pAlloc(), sg = pAlloc(), vr = pAlloc(), vm = pAlloc(), vb = pAlloc();
+    const out = pAlloc(), pk = pAlloc(), kT = pAlloc(), sb = pAlloc(), sO = pAlloc(), sL = pAlloc(), sS = pAlloc(), jt = pAlloc();
+    const c0 = pAlloc(), c1 = pAlloc(), c2 = pAlloc(), c3 = pAlloc(), uv = pAlloc(), pr = pAlloc();
+    const n = pAlloc(), i = pAlloc(), tg = pAlloc(), ro = pAlloc(), ch = pAlloc(), uN = pAlloc(), j = pAlloc(), bLn = pAlloc(), bl = pAlloc(), u0 = pAlloc();
+    const { colOff, tags } = buildLayout;
+
+    const rVFn = `local function ${rV}(${sg})local ${vr},${vm},${vb}=0,1,0;repeat ${vb}=${U.breadu8}(${bufVar},${pos});${pos}=${pos}+1;${vr}=${vr}+(${vb}%128)*${vm};${vm}=${vm}*128;until ${vb}<128;if ${sg} then if ${vr}%2==0 then return ${vr}/2;end;return -(${vr}+1)/2;end;return ${vr};end;`;
+
+    const headerPart = buildLayout.headerOrder
+      .map((field) => {
+        if (field === 'numParams') return `${out}[${S.numParams}]=${rV}();`;
+        if (field === 'isVararg') return `${out}[${S.isVararg}]=${U.breadu8}(${bufVar},${pos});${pos}=${pos}+1;`;
+        if (field === 'maxReg') return `${out}[${S.maxReg}]=${rV}();`;
+        if (field === 'regBase') return `${out}[${S.regBase}]=${U.bxor}(${rV}(),${U.kDispMask});`;
+        if (field === 'protoKey') return `${pk}=${U.bxor}(${U.breadu8}(${bufVar},${pos}),${U.kDispMask});${pos}=${pos}+1;${out}[${S.pKey}]=${pk};`;
+        if (field === 'entryVm') return `${out}[${S.entryVm}]=${U.bxor}(${rV}(),${U.kDispMask});`;
+        throw new Error(`Unknown headerOrder field: ${field}`);
+      })
+      .join('');
+
+    const sectionPart = buildLayout.sectionOrder
+      .map((sec) => {
+        if (sec === 'consts') {
+          return `${n}=${rV}();${kT}=${U.tcreate}(${n});${sO}={};${sL}={};${sS}={};for ${i}=1,${n} do ${tg}=${U.breadu8}(${bufVar},${pos});${pos}=${pos}+1;if ${tg}==${tags.nil} then ${kT}[${i}]=nil;elseif ${tg}==${tags.true} then ${kT}[${i}]=true;elseif ${tg}==${tags.false} then ${kT}[${i}]=false;elseif ${tg}==${tags.str} or ${tg}==${tags.num} then ${sO}[${i}]=${rV}();${sL}[${i}]=${rV}();${sS}[${i}]=${rV}();end;end;${n}=${rV}();${sb}=${U.bcreate}(${n});if ${n}>0 then ${U.bcopy}(${sb},0,${bufVar},${pos},${n});${pos}=${pos}+${n};end;${out}[${S.K}]=${kT};${out}[${S.SB}]=${sb};${out}[${S.sOff}]=${sO};${out}[${S.sLen}]=${sL};${out}[${S.sSalt}]=${sS};`;
+        }
+        if (sec === 'jt') {
+          return `${n}=${rV}();${jt}=${U.tcreate}(${n});for ${i}=1,${n} do ${jt}[${i}]=${rV}();end;${out}[${S.JT}]=${jt};`;
+        }
+        if (sec === 'code') {
+          return `${n}=${rV}();${c0},${c1},${c2},${c3}=${U.tcreate}(${n}),${U.tcreate}(${n}),${U.tcreate}(${n}),${U.tcreate}(${n});for ${i}=1,${n} do ${ro}=(${i}*${buildLayout.argStep}+${pk})%${buildLayout.rMod1};${c0}[${i}]=${rV}(true)${signedSub(colOff[0])}-${U.kArgKey}-${ro};${c1}[${i}]=${rV}(true)${signedSub(colOff[1])}+${U.kArgKey}+${ro};${c2}[${i}]=${rV}(true)${signedSub(colOff[2])}-${U.kArgKey}-((${ro}*${buildLayout.rMul2})%${buildLayout.rMod2});${c3}[${i}]=${rV}(true)${signedSub(colOff[3])}+${U.kArgKey}+((${ro}*${buildLayout.rMul3})%${buildLayout.rMod3});end;${out}[${S.c0}]=${c0};${out}[${S.c1}]=${c1};${out}[${S.c2}]=${c2};${out}[${S.c3}]=${c3};`;
+        }
+        if (sec === 'upvalues') {
+          return `${n}=${rV}();${uv}=${U.tcreate}(${n});for ${i}=1,${n} do ${u0}=${U.breadu8}(${bufVar},${pos});${pos}=${pos}+1;${uv}[${i}]={${u0},${rV}()};end;${out}[${S.uv}]=${uv};`;
+        }
+        if (sec === 'protos') {
+          return `${n}=${rV}();${pr}=${U.tcreate}(${n});for ${i}=1,${n} do ${ch}=${U.tcreate}(${buildLayout.protoSlotCap});${uN}=${rV}();${uv}=${U.tcreate}(${uN});for ${j}=1,${uN} do ${u0}=${U.breadu8}(${bufVar},${pos});${pos}=${pos}+1;${uv}[${j}]={${u0},${rV}()};end;${ch}[${S.uv}]=${uv};${ch}[${S.blobSalt}]=${rV}();${bLn}=${rV}();${bl}=${U.bcreate}(${bLn});if ${bLn}>0 then ${U.bcopy}(${bl},0,${bufVar},${pos},${bLn});${pos}=${pos}+${bLn};end;${ch}[${S.blob}]=${bl};${pr}[${i}]=${ch};end;${out}[${S.protos}]=${pr};`;
+        }
+        throw new Error(`Unknown sectionOrder section: ${sec}`);
+      })
+      .join('');
+
+    const tagExpr = `(${pk}*${buildLayout.pTagM1}+#${out}[${S.c0}]*${buildLayout.pTagM2}+${out}[${S.maxReg}]*${buildLayout.pTagM3}+${out}[${S.numParams}]+#${out}[${S.JT}]*${buildLayout.pTagM4})%${M.cM32}`;
+    const postPart = isRoot
+      ? `${n}=${tagExpr};${U.kPmix}=(${U.bxor}(${U.kPmix},${n})*${buildLayout.protoMixMul})%${M.cM32};${U.kMain}=${out};`
+      : `${n}=${tagExpr};${out}[${S.regBase}]=${U.bxor}(${out}[${S.regBase}],${U.band}(${n},${M.c255}));${out}[${S.entryVm}]=${U.bxor}(${out}[${S.entryVm}],${U.band}(${U.rshift}(${n},8),1023));return ${out};`;
+
+    return `local ${pos}=0;${rVFn}local ${out}=${U.tcreate}(${buildLayout.protoSlotCap});local ${pk}=0;local ${kT},${sb},${sO},${sL},${sS},${jt},${c0},${c1},${c2},${c3},${uv},${pr},${n},${i},${tg},${ro},${ch},${uN},${j},${bLn},${bl},${u0};${headerPart}${sectionPart}${postPart}`;
+  }
+
+  // 1) Unified Core Dispatcher (Child Deserializer + Ephemeral 4-Slot Rolling Vault + Error Masking + Decoys)
   const coreDispatcherLua = (() => {
     const used = new Set([
       M.c255, M.cM29, M.cMask29, M.cM32,
@@ -496,66 +471,26 @@ export function buildLuauVmWrapper(encryptedRaw, buildLayout, options = {}) {
       U.type, U.sgsub, U.sErrPat, U.sErrTag, U.error,
     ]);
     const p = createAlphaPool(rng, used);
-    const md = p(), x1 = p(), x2 = p(), x3 = p(), x4 = p(), x5 = p(), x6 = p(), x7 = p(), x8 = p();
+    const md = p(), x1 = p(), x2 = p(), x3 = p(), x4 = p(), x5 = p(), x6 = p(), x7 = p(), x8 = p(), x9 = p(), x10 = p();
 
-    // Branch A: Bytecode Deserializer (M_READ)
-    const readBranch = (() => {
-      const rp = createAlphaPool(rng, new Set([...used, md, x1, x2]));
-      const pos = rp(), rV = rp(), sg = rp(), vr = rp(), vm = rp(), vb = rp();
-      const out = rp(), pk = rp(), kT = rp(), sb = rp(), sO = rp(), sL = rp(), sS = rp(), jt = rp();
-      const c0 = rp(), c1 = rp(), c2 = rp(), c3 = rp(), uv = rp(), pr = rp();
-      const n = rp(), i = rp(), tg = rp(), ro = rp(), ch = rp(), uN = rp(), j = rp(), bLn = rp(), bl = rp(), u0 = rp();
-      const { colOff, tags } = buildLayout;
+    // Branch A: Child-only Bytecode Deserializer (binds child regBase & entryVm to its structural pTag)
+    const readBranch = buildDeserializeBody(
+      x1,
+      false,
+      createAlphaPool(rng, new Set([...used, md, x1, x2])),
+    );
 
-      const rVFn = `local function ${rV}(${sg})local ${vr},${vm},${vb}=0,1,0;repeat ${vb}=${U.breadu8}(${x1},${pos});${pos}=${pos}+1;${vr}=${vr}+(${vb}%128)*${vm};${vm}=${vm}*128;until ${vb}<128;if ${sg} then if ${vr}%2==0 then return ${vr}/2;end;return -(${vr}+1)/2;end;return ${vr};end;`;
-
-      const headerPart = buildLayout.headerOrder
-        .map((field) => {
-          if (field === 'numParams') return `${out}[${S.numParams}]=${rV}();`;
-          if (field === 'isVararg') return `${out}[${S.isVararg}]=${U.breadu8}(${x1},${pos});${pos}=${pos}+1;`;
-          if (field === 'maxReg') return `${out}[${S.maxReg}]=${rV}();`;
-          if (field === 'regBase') return `${out}[${S.regBase}]=${U.bxor}(${rV}(),${U.kDispMask});`;
-          if (field === 'protoKey') return `${pk}=${U.bxor}(${U.breadu8}(${x1},${pos}),${U.kDispMask});${pos}=${pos}+1;${out}[${S.pKey}]=${pk};`;
-          if (field === 'entryVm') return `${out}[${S.entryVm}]=${U.bxor}(${rV}(),${U.kDispMask});`;
-          throw new Error(`Unknown headerOrder field: ${field}`);
-        })
-        .join('');
-
-      const sectionPart = buildLayout.sectionOrder
-        .map((sec) => {
-          if (sec === 'consts') {
-            return `${n}=${rV}();${kT}=${U.tcreate}(${n});${sO}={};${sL}={};${sS}={};for ${i}=1,${n} do ${tg}=${U.breadu8}(${x1},${pos});${pos}=${pos}+1;if ${tg}==${tags.nil} then ${kT}[${i}]=nil;elseif ${tg}==${tags.true} then ${kT}[${i}]=true;elseif ${tg}==${tags.false} then ${kT}[${i}]=false;elseif ${tg}==${tags.str} or ${tg}==${tags.num} then ${sO}[${i}]=${rV}();${sL}[${i}]=${rV}();${sS}[${i}]=${rV}();end;end;${n}=${rV}();${sb}=${U.bcreate}(${n});if ${n}>0 then ${U.bcopy}(${sb},0,${x1},${pos},${n});${pos}=${pos}+${n};end;${out}[${S.K}]=${kT};${out}[${S.SB}]=${sb};${out}[${S.sOff}]=${sO};${out}[${S.sLen}]=${sL};${out}[${S.sSalt}]=${sS};`;
-          }
-          if (sec === 'jt') {
-            return `${n}=${rV}();${jt}=${U.tcreate}(${n});for ${i}=1,${n} do ${jt}[${i}]=${rV}();end;${out}[${S.JT}]=${jt};`;
-          }
-          if (sec === 'code') {
-            return `${n}=${rV}();${c0},${c1},${c2},${c3}=${U.tcreate}(${n}),${U.tcreate}(${n}),${U.tcreate}(${n}),${U.tcreate}(${n});for ${i}=1,${n} do ${ro}=(${i}*${buildLayout.argStep}+${pk})%${buildLayout.rMod1};${c0}[${i}]=${rV}(true)${signedSub(colOff[0])}-${U.kArgKey}-${ro};${c1}[${i}]=${rV}(true)${signedSub(colOff[1])}+${U.kArgKey}+${ro};${c2}[${i}]=${rV}(true)${signedSub(colOff[2])}-${U.kArgKey}-((${ro}*${buildLayout.rMul2})%${buildLayout.rMod2});${c3}[${i}]=${rV}(true)${signedSub(colOff[3])}+${U.kArgKey}+((${ro}*${buildLayout.rMul3})%${buildLayout.rMod3});end;${out}[${S.c0}]=${c0};${out}[${S.c1}]=${c1};${out}[${S.c2}]=${c2};${out}[${S.c3}]=${c3};`;
-          }
-          if (sec === 'upvalues') {
-            return `${n}=${rV}();${uv}=${U.tcreate}(${n});for ${i}=1,${n} do ${u0}=${U.breadu8}(${x1},${pos});${pos}=${pos}+1;${uv}[${i}]={${u0},${rV}()};end;${out}[${S.uv}]=${uv};`;
-          }
-          if (sec === 'protos') {
-            return `${n}=${rV}();${pr}=${U.tcreate}(${n});for ${i}=1,${n} do ${ch}=${U.tcreate}(${buildLayout.protoSlotCap});${uN}=${rV}();${uv}=${U.tcreate}(${uN});for ${j}=1,${uN} do ${u0}=${U.breadu8}(${x1},${pos});${pos}=${pos}+1;${uv}[${j}]={${u0},${rV}()};end;${ch}[${S.uv}]=${uv};${ch}[${S.blobSalt}]=${rV}();${bLn}=${rV}();${bl}=${U.bcreate}(${bLn});if ${bLn}>0 then ${U.bcopy}(${bl},0,${x1},${pos},${bLn});${pos}=${pos}+${bLn};end;${ch}[${S.blob}]=${bl};${pr}[${i}]=${ch};end;${out}[${S.protos}]=${pr};`;
-          }
-          throw new Error(`Unknown sectionOrder section: ${sec}`);
-        })
-        .join('');
-
-      const foldPart = `if ${x2} then ${n}=(${pk}*${buildLayout.pTagM1}+#${out}[${S.c0}]*${buildLayout.pTagM2}+${out}[${S.maxReg}]*${buildLayout.pTagM3}+${out}[${S.numParams}]+#${out}[${S.JT}]*${buildLayout.pTagM4})%${M.cM32};${U.kPmix}=(${U.bxor}(${U.kPmix},${n})*${buildLayout.protoMixMul})%${M.cM32};end;`;
-
-      return `local ${pos}=0;${rVFn}local ${out}=${U.tcreate}(${buildLayout.protoSlotCap});local ${pk}=0;local ${kT},${sb},${sO},${sL},${sS},${jt},${c0},${c1},${c2},${c3},${uv},${pr},${n},${i},${tg},${ro},${ch},${uN},${j},${bLn},${bl},${u0};${headerPart}${sectionPart}${foldPart}return ${out};`;
-    })();
-
-    // Branch B: 4-Mode Scrambled Vault Decoder (decrypts BOTH strings & float64 numbers lazily)
+    // Branch B: 4-Mode Scrambled Vault with Ephemeral 4-Slot Frame Cache for Strings (never caches plaintext strings in K!)
     const strBranch = (() => {
-      const sp = createAlphaPool(rng, new Set([...used, md, x1, x2, x3, x4, x5, x6, x7, x8]));
+      const sp = createAlphaPool(rng, new Set([...used, md, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10]));
       const off = sp(), pkLn = sp(), isN = sp(), md4 = sp(), ln = sp(), mid = sp();
-      const slt = sp(), k = sp(), prv = sp(), res = sp(), tmp = sp(), j = sp(), enc = sp(), ks = sp(), dst = sp();
+      const slt = sp(), k = sp(), prv = sp(), res = sp(), tmp = sp(), j = sp(), enc = sp(), ks = sp(), dst = sp(), cp = sp();
       const sc = buildLayout.strCipher;
       const stepLua = emitStreamStepLua(k, sc, U.bxor, U.band, U.lshift, U.rshift, M.cM29, M.cMask29);
 
       return [
+        // Check 4-slot ephemeral frame cache first (x9 = scK, x10 = scV)
+        `if ${x9} then for ${j}=1,4 do if ${x9}[${j}]==${x8} then return ${x10}[${j}];end;end;end;`,
         `local ${off}=${x3}[${x8}];`,
         `if ${off}~=nil then `,
         `local ${pkLn}=${x4}[${x8}];`,
@@ -580,17 +515,17 @@ export function buildLuauVmWrapper(encryptedRaw, buildLayout, options = {}) {
         `end;`,
         `if ${isN}==1 then ${res}=${U.breadf64}(${tmp},0);else ${res}=${U.breadstr}(${tmp},0,${ln});end;`,
         `${U.bfill}(${tmp},0,0);`,
-        `${U.bfill}(${x2},${off},0,${ln});`,
         `end;`,
-        `${x1}[${x8}]=${res};`,
-        `${x3}[${x8}]=nil;${x4}[${x8}]=nil;${x5}[${x8}]=nil;`,
+        // Numbers cache into K & wipe vault slice; Strings stay ephemeral in 4-slot frame cache only!
+        `if ${isN}==1 then ${x1}[${x8}]=${res};${x3}[${x8}]=nil;${x4}[${x8}]=nil;${x5}[${x8}]=nil;if ${ln}>0 then ${U.bfill}(${x2},${off},0,${ln});end;`,
+        `elseif ${x9} then local ${cp}=${x9}[0] or 1;${x9}[${cp}]=${x8};${x10}[${cp}]=${res};${x9}[0]=(${cp}%4)+1;end;`,
         `return ${res};`,
         `end;`,
         `return ${x1}[${x8}];`,
       ].join('');
     })();
 
-    // Branch C: Error Masking (M_ERR)
+    // Branch C: Error Masking
     const errBranch = `if ${U.type}(${x1})==${U.type}("")then ${x1}=${U.sgsub}(${x1},${U.sErrPat},${U.sErrTag});end;${U.error}(${x1},0);`;
 
     // Decoy Branches D & E
@@ -618,23 +553,24 @@ export function buildLuauVmWrapper(encryptedRaw, buildLayout, options = {}) {
         : `if ${md}>${pv} then ${right}else ${left}end;`;
     }
 
-    return `function(${md},${x1},${x2},${x3},${x4},${x5},${x6},${x7},${x8})${buildModeTree(0, modeCases.length - 1)}end`;
+    return `function(${md},${x1},${x2},${x3},${x4},${x5},${x6},${x7},${x8},${x9},${x10})${buildModeTree(0, modeCases.length - 1)}end`;
   })();
 
-  // 2) Private VM Closure Factory (5 banks, dynamic fetch masking, differential edge-keyed FLOW_GO, per-proto regBase)
+  // 2) Private VM Closure Factory (True On-the-Fly Decoding, Per-Bank Crypto + MBA, Distributed Silent Anti-Tamper, Callback Error Masking)
   const wrapProtoFnLua = (() => {
     const used = new Set([
-      M.c255, M.cM29, M.cMask29,
-      U.kProtoCache, U.kVKey, U.kVKey2, U.kStrInvSbox,
+      M.c256, M.c255, M.c65k, M.cM29, M.cMask29,
+      U.kProtoCache, U.kThreadGuard, U.kVKey, U.kVKey2, U.kStrInvSbox,
+      U.cProbes, U.sS,
       U.fnCore, U.fnVm,
       U.bxor, U.band, U.rshift, U.lshift,
       U.blen, U.breadu8, U.bwriteu8, U.bfill,
-      U.tunpack, U.tpack, U.tcreate, U.mfloor,
-      U.tonum, U.tostr, U.type, U.getmt, U.next, U.env,
+      U.tunpack, U.tpack, U.tcreate,
+      U.sbyte, U.tonum, U.tostr, U.type, U.getmt, U.next, U.pcall, U.dbgInfo, U.coRun, U.env,
       U.gGame, U.gWs, U.gInst, U.gV3, U.gCf,
       U.gC3, U.gU2, U.gTi, U.gEnum, U.gTask,
       U.gMath, U.gStr, U.gBit32, U.gTbl,
-      U.sIter, U.sCall,
+      U.sIter, U.sCall, U.sUdata,
     ]);
     const p = createAlphaPool(rng, used);
     const L = {
@@ -643,17 +579,21 @@ export function buildLuauVmWrapper(encryptedRaw, buildLayout, options = {}) {
       K: p(), SB: p(), sOff: p(), sLen: p(), sSalt: p(), JT: p(), pKey: p(),
       c0: p(), c1: p(), c2: p(), c3: p(),
       protos: p(), numParams: p(), isVararg: p(), maxReg: p(), regBase: p(), entryVm: p(),
-      R: p(), varargs: p(), varargCount: p(), args: p(),
+      execFn: p(), th: p(), rP: p(),
+      R: p(), scK: p(), scV: p(), varargs: p(), varargCount: p(), args: p(),
       pc: p(), top: p(), vm: p(), vk1: p(), vk2: p(),
       dOp: p(), d0: p(), d1: p(), d2: p(),
+      blkK: p(), blkRem: p(), uOp: p(),
       op: p(), A: p(), B: p(), C: p(),
       i: p(), t1: p(), t2: p(), t3: p(), t4: p(),
     };
 
     const cCols = [L.c0, L.c1, L.c2, L.c3];
     const dVars = [L.dOp, L.d0, L.d1, L.d2];
+
+    // Zero false/nil bug: checks sOff[idx] instead of (K[idx] or ...); strings use ephemeral 4-slot frame cache
     const getK = (idxExpr) =>
-      `(${L.K}[${idxExpr}] or ${U.fnCore}(${M_STR},${L.K},${L.SB},${L.sOff},${L.sLen},${L.sSalt},${L.pKey},${L.vk1},${idxExpr}))`;
+      `(${L.sOff}[${idxExpr}]~=nil and ${U.fnCore}(${M_STR},${L.K},${L.SB},${L.sOff},${L.sLen},${L.sSalt},${L.pKey},${L.vk1},${idxExpr},${L.scK},${L.scV}) or ${L.K}[${idxExpr}])`;
 
     const updateFetchDeltasLua = [
       `${L.dOp}=${U.band}(${U.bxor}(${L.vk2},${U.rshift}(${L.vk2},${fc.shOp})),511);`,
@@ -662,20 +602,15 @@ export function buildLuauVmWrapper(encryptedRaw, buildLayout, options = {}) {
       `${L.d2}=${U.band}(${U.rshift}(${L.vk2},${fc.sh2}),127);`,
     ].join('');
 
-    const blkStepLua = emitStreamStepLua(L.t1, buildLayout.blkCipher, U.bxor, U.band, U.lshift, U.rshift, M.cM29, M.cMask29);
     const bc = buildLayout.blobCipher;
     const blobStepLua = emitStreamStepLua(L.dk, bc, U.bxor, U.band, U.lshift, U.rshift, M.cM29, M.cMask29);
 
-    const { blkShifts, blkSigns, unpackBias, unpackShiftB, unpackShiftC } = buildLayout;
-    const blkColDelta = (colIdx) => {
-      const sh = blkShifts[colIdx];
-      const expr =
-        sh === 0
-          ? `${U.band}(${L.t1},${M.c255})`
-          : `${U.band}(${U.rshift}(${L.t1},${sh}),${M.c255})`;
-      const invSign = blkSigns[colIdx] === 1 ? '-' : '+';
-      return `${cCols[colIdx]}[${L.t2}]=${cCols[colIdx]}[${L.t2}]${invSign}${expr};`;
-    };
+    // Per-bank MBA +1 increment (breaks simple AST pattern matching on pc=pc+1)
+    function mbaInc(v, bank) {
+      if (bank.mbaMode === 0) return `${v}=${v}+1;`;
+      if (bank.mbaMode === 1) return `${v}=${U.bxor}(${v},1)+2*${U.band}(${v},1);`;
+      return `${v}=${v}-(-1);`;
+    }
 
     function getHandlerBody(slot, bank) {
       const lanes = [L.A, L.B, L.C];
@@ -716,7 +651,7 @@ export function buildLuauVmWrapper(encryptedRaw, buildLayout, options = {}) {
           `${L.t1}=${L.R}[${sB}];${L.R}[${sA}]=(${L.t1}==${L.R}[${sC}]);`,
           `if ${L.R}[${sA}] then ${L.pc}=${sB};end;`,
           `${L.t1}=${L.R}[${sB}];${L.R}[${sA}]=${L.t1}-${L.R}[${sC}];`,
-          `${L.t2}=${getK(sC)};${L.R}[${sA}]=${L.R}[${sB}]/${L.t2};`,
+          `${L.t2}=${getK(sC)};${L.R}[${sA}]=${L.R}[${sB}]//${L.t2};`,
           `if ${L.R}[${sA}]==${getK(sC)} then ${L.pc}=${sB};end;`,
         ];
         return decoys[slot.variant % decoys.length];
@@ -726,47 +661,46 @@ export function buildLuauVmWrapper(encryptedRaw, buildLayout, options = {}) {
       switch (slot.name) {
         case 'NOP':
           return `${L.top}=${L.top};`;
-        case 'KEY_STEP':
+        case 'KEY_STEP': {
+          // Distributed Silent Anti-Tamper: verifies C-closure probe[sB] on function entry; mismatch silently corrupts vk1
+          if (options.antiTamper !== false) {
+            return [
+              `${L.t2}=0;`,
+              `if ${U.dbgInfo} then `,
+              `${L.t3}=${U.dbgInfo}(${U.cProbes}[${sB}],${U.sS});`,
+              `if ${U.type}(${L.t3})==${U.type}(${U.sS})then `,
+              `${L.t4},${L.i},${L.t1}=${U.sbyte}(${L.t3},1,3);`,
+              `${L.t2}=${U.bxor}(${U.bxor}((${L.t4} or 0)*${M.c65k}+(${L.i} or 0)*${M.c256}+(${L.t1} or 0),${U.lshift}(#${L.t3},24)),${U.bxor}(${sigEnc},${sigMask}));`,
+              `else ${L.t2}=1;end;end;`,
+              `${L.t1}=(${L.vk1}*${buildLayout.vkStepMul}+${buildLayout.vkStepAdd}+${U.bxor}(${sA},${L.t2}))%${M.cM29};`,
+              `${L.vk1}=${U.bxor}(${L.t1},${U.rshift}(${L.t1},${buildLayout.vkStepShift}));`,
+            ].join('');
+          }
           return `${L.t1}=(${L.vk1}*${buildLayout.vkStepMul}+${buildLayout.vkStepAdd}+${sA})%${M.cM29};${L.vk1}=${U.bxor}(${L.t1},${U.rshift}(${L.t1},${buildLayout.vkStepShift}));`;
+        }
         case 'DECRYPT_BLK': {
-          const opColArr = cCols[bank.colPerm[0]];
-          const d0 = blkColDelta(0), d1 = blkColDelta(1), d2 = blkColDelta(2), d3 = blkColDelta(3);
-          const nopMasked = `${bank.nopWireId}${fwdOp(bank.fetchSign[0])}${L.dOp}`;
-          if (ver === 1) {
-            return `${L.t1}=${U.bxor}(${L.vk2},${L.vk1},${sA});${L.t2}=${L.pc};for ${L.i}=1,${sB} do ${blkStepLua}${d3}${d2}${d1}${d0}${L.t2}=${L.t2}+1;end;${opColArr}[${L.pc}-1]=${nopMasked};`;
-          }
-          if (ver === 2) {
-            return `${L.t1}=${U.bxor}(${L.vk1},${sA},${L.vk2});${L.t2}=${L.pc};for ${L.i}=1,${sB} do ${blkStepLua}${d1}${d3}${d0}${d2}${L.t2}=${L.t2}+1;end;${opColArr}[${L.pc}-1]=${nopMasked};`;
-          }
-          return `${L.t1}=${U.bxor}(${sA},${L.vk1},${L.vk2});${L.t2}=${L.pc};for ${L.i}=1,${sB} do ${blkStepLua}${d0}${d1}${d2}${d3}${L.t2}=${L.t2}+1;end;${opColArr}[${L.pc}-1]=${nopMasked};`;
+          // True On-the-Fly Block Decryption: initializes frame-local stream state (ZERO mutation to c0..c3!)
+          if (ver === 1) return `${L.blkK}=${U.bxor}(${L.vk2},${L.vk1},${sA});${L.blkRem}=${sB};`;
+          if (ver === 2) return `${L.blkRem}=${sB};${L.blkK}=${U.bxor}(${L.vk1},${sA},${L.vk2});`;
+          return `${L.blkK}=${U.bxor}(${sA},${L.vk1},${L.vk2});${L.blkRem}=${sB};`;
         }
         case 'UNPACK_INST': {
-          const colOp = cCols[bank.colPerm[0]];
-          const colP0 = cCols[bank.colPerm[1]];
-          const colP1 = cCols[bank.colPerm[2]];
-          const colP2 = cCols[bank.colPerm[3]];
-          const mOp = `${fwdOp(bank.fetchSign[0])}${L.dOp}`;
-          const m0 = `${fwdOp(bank.fetchSign[1])}${dVars[bank.fetchDeltaPerm[0]]}`;
-          const m1 = `${fwdOp(bank.fetchSign[2])}${dVars[bank.fetchDeltaPerm[1]]}`;
-          const m2 = `${fwdOp(bank.fetchSign[3])}${dVars[bank.fetchDeltaPerm[2]]}`;
-          const wireExpr = `${U.rshift}(${L.t1},20)*${bank.opMul}+${bank.opOff}${mOp}`;
+          // True On-the-Fly Instruction Unpacking: unpacks into frame-local (uOp, A, B, C) without touching c0..c3!
+          const uWire = `${U.rshift}(${L.t1},20)*${bank.opMul}+${bank.opOff}`;
+          const uBias = bank.unpackBias;
           if (ver === 1) {
-            return `${L.t3}=${U.bxor}(${L.vk2},${L.vk1});${L.t2}=${L.pc}-1;${L.t1}=${U.bxor}(${sA},${U.band}(${L.t3},268435455),${buildLayout.unpackMaskA});${colP2}[${L.t2}]=${U.bxor}(${sC},${U.band}(${U.rshift}(${L.t3},${unpackShiftC}),1048575),${buildLayout.unpackMaskC})-${unpackBias}${m2};${colP1}[${L.t2}]=${U.bxor}(${sB},${U.band}(${U.rshift}(${L.t3},${unpackShiftB}),1048575),${buildLayout.unpackMaskB})-${unpackBias}${m1};${colP0}[${L.t2}]=${U.band}(${L.t1},1048575)-${unpackBias}${m0};${colOp}[${L.t2}]=${wireExpr};${L.pc}=${L.t2};`;
+            return `${L.t3}=${U.bxor}(${L.vk2},${L.vk1});${L.t1}=${U.bxor}(${sA},${U.band}(${L.t3},268435455),${bank.unpackMaskA});${L.t2}=${U.bxor}(${sB},${U.band}(${U.rshift}(${L.t3},${bank.unpackShiftB}),1048575),${bank.unpackMaskB})-${uBias};${L.t4}=${U.bxor}(${sC},${U.band}(${U.rshift}(${L.t3},${bank.unpackShiftC}),1048575),${bank.unpackMaskC})-${uBias};${L.A}=${U.band}(${L.t1},1048575)-${uBias};${L.B}=${L.t2};${L.C}=${L.t4};${L.uOp}=${uWire};`;
           }
-          if (ver === 2) {
-            return `${L.t2}=${L.pc}-1;${L.t3}=${U.bxor}(${L.vk1},${L.vk2});${L.t1}=${U.bxor}(${buildLayout.unpackMaskA},${sA},${U.band}(${L.t3},268435455));${colP1}[${L.t2}]=${U.bxor}(${buildLayout.unpackMaskB},${sB},${U.band}(${U.rshift}(${L.t3},${unpackShiftB}),1048575))-${unpackBias}${m1};${colOp}[${L.t2}]=${wireExpr};${colP2}[${L.t2}]=${U.bxor}(${buildLayout.unpackMaskC},${sC},${U.band}(${U.rshift}(${L.t3},${unpackShiftC}),1048575))-${unpackBias}${m2};${colP0}[${L.t2}]=${U.band}(${L.t1},1048575)-${unpackBias}${m0};${L.pc}=${L.t2};`;
-          }
-          return `${L.t3}=${U.bxor}(${L.vk1},${L.vk2});${L.t2}=${L.pc}-1;${L.t1}=${U.bxor}(${sA},${U.band}(${L.t3},268435455),${buildLayout.unpackMaskA});${colOp}[${L.t2}]=${wireExpr};${colP0}[${L.t2}]=${U.band}(${L.t1},1048575)-${unpackBias}${m0};${colP1}[${L.t2}]=${U.bxor}(${sB},${U.band}(${U.rshift}(${L.t3},${unpackShiftB}),1048575),${buildLayout.unpackMaskB})-${unpackBias}${m1};${colP2}[${L.t2}]=${U.bxor}(${sC},${U.band}(${U.rshift}(${L.t3},${unpackShiftC}),1048575),${buildLayout.unpackMaskC})-${unpackBias}${m2};${L.pc}=${L.t2};`;
+          return `${L.t3}=${U.bxor}(${L.vk1},${L.vk2});${L.t1}=${U.bxor}(${sA},${U.band}(${L.t3},268435455),${bank.unpackMaskA});${L.t2}=${U.bxor}(${sB},${U.band}(${U.rshift}(${L.t3},${bank.unpackShiftB}),1048575),${bank.unpackMaskB})-${uBias};${L.t4}=${U.bxor}(${sC},${U.band}(${U.rshift}(${L.t3},${bank.unpackShiftC}),1048575),${bank.unpackMaskC})-${uBias};${L.uOp}=${uWire};${L.A}=${U.band}(${L.t1},1048575)-${uBias};${L.B}=${L.t2};${L.C}=${L.t4};`;
         }
         case 'FLOW_GO': {
-          // Differential edge-keyed transition: targetSalt = bxor(sA, current vk2)
           if (ver === 1) {
-            return `${L.t1}=(${U.bxor}(${sA},${L.vk2})+${buildLayout.vk2StepAdd}+${L.vk1}*${buildLayout.vk2StepMul})%${M.cM29};${L.vk2}=${U.bxor}(${U.rshift}(${L.t1},${buildLayout.vk2StepShift}),${L.t1});${updateFetchDeltasLua}${L.t2}=${U.bxor}(${U.band}(${L.vk2},1048575),${sB})-${sC};${L.t3}=${U.bxor}(${U.band}(${U.bxor}((${L.t2}*${buildLayout.jtStep})%1073741824,${buildLayout.jtMask},${L.vk2},${L.vk1}),1073741823),${L.JT}[${L.t2}]);${L.t4}=${U.rshift}(${L.t3},20);${L.pc}=${U.band}(${L.t3},1048575);if ${L.vm}~=${L.t4} then ${L.vm}=${L.t4};break;end;`;
+            return `${L.blkRem}=0;${L.t1}=(${U.bxor}(${sA},${L.vk2})+${buildLayout.vk2StepAdd}+${L.vk1}*${buildLayout.vk2StepMul})%${M.cM29};${L.vk2}=${U.bxor}(${U.rshift}(${L.t1},${buildLayout.vk2StepShift}),${L.t1});${updateFetchDeltasLua}${L.t2}=${U.bxor}(${U.band}(${L.vk2},1048575),${sB})-${sC};${L.t3}=${U.bxor}(${U.band}(${U.bxor}((${L.t2}*${buildLayout.jtStep})%1073741824,${buildLayout.jtMask},${L.vk2},${L.vk1}),1073741823),${L.JT}[${L.t2}]);${L.t4}=${U.rshift}(${L.t3},20);${L.pc}=${U.band}(${L.t3},1048575);if ${L.vm}~=${L.t4} then ${L.vm}=${L.t4};break;end;`;
           }
           if (ver === 2) {
-            return `${L.t4}=${U.bxor}(${L.vk2},${sA});${L.t1}=(${L.vk1}*${buildLayout.vk2StepMul}+${L.t4}+${buildLayout.vk2StepAdd})%${M.cM29};${L.vk2}=${U.bxor}(${L.t1},${U.rshift}(${L.t1},${buildLayout.vk2StepShift}));${updateFetchDeltasLua}${L.t2}=${U.bxor}(${sB},${U.band}(${L.vk2},1048575))-${sC};${L.t3}=${U.bxor}(${L.JT}[${L.t2}],${U.band}(${U.bxor}(${L.vk2},${L.vk1},(${L.t2}*${buildLayout.jtStep})%1073741824,${buildLayout.jtMask}),1073741823));${L.pc}=${U.band}(${L.t3},1048575);${L.t4}=${U.rshift}(${L.t3},20);if ${L.vm}~=${L.t4} then ${L.vm}=${L.t4};break;end;`;
+            return `${L.blkRem}=0;${L.t4}=${U.bxor}(${L.vk2},${sA});${L.t1}=(${L.vk1}*${buildLayout.vk2StepMul}+${L.t4}+${buildLayout.vk2StepAdd})%${M.cM29};${L.vk2}=${U.bxor}(${L.t1},${U.rshift}(${L.t1},${buildLayout.vk2StepShift}));${updateFetchDeltasLua}${L.t2}=${U.bxor}(${sB},${U.band}(${L.vk2},1048575))-${sC};${L.t3}=${U.bxor}(${L.JT}[${L.t2}],${U.band}(${U.bxor}(${L.vk2},${L.vk1},(${L.t2}*${buildLayout.jtStep})%1073741824,${buildLayout.jtMask}),1073741823));${L.pc}=${U.band}(${L.t3},1048575);${L.t4}=${U.rshift}(${L.t3},20);if ${L.vm}~=${L.t4} then ${L.vm}=${L.t4};break;end;`;
           }
-          return `${L.t1}=(${L.vk1}*${buildLayout.vk2StepMul}+${buildLayout.vk2StepAdd}+${U.bxor}(${sA},${L.vk2}))%${M.cM29};${L.vk2}=${U.bxor}(${L.t1},${U.rshift}(${L.t1},${buildLayout.vk2StepShift}));${updateFetchDeltasLua}${L.t2}=${U.bxor}(${sB},${U.band}(${L.vk2},1048575))-${sC};${L.t3}=${U.bxor}(${L.JT}[${L.t2}],${U.band}(${U.bxor}(${L.vk1},${L.vk2},${buildLayout.jtMask},(${L.t2}*${buildLayout.jtStep})%1073741824),1073741823));${L.pc}=${U.band}(${L.t3},1048575);${L.t4}=${U.rshift}(${L.t3},20);if ${L.t4}~=${L.vm} then ${L.vm}=${L.t4};break;end;`;
+          return `${L.blkRem}=0;${L.t1}=(${L.vk1}*${buildLayout.vk2StepMul}+${buildLayout.vk2StepAdd}+${U.bxor}(${sA},${L.vk2}))%${M.cM29};${L.vk2}=${U.bxor}(${L.t1},${U.rshift}(${L.t1},${buildLayout.vk2StepShift}));${updateFetchDeltasLua}${L.t2}=${U.bxor}(${sB},${U.band}(${L.vk2},1048575))-${sC};${L.t3}=${U.bxor}(${L.JT}[${L.t2}],${U.band}(${U.bxor}(${L.vk1},${L.vk2},${buildLayout.jtMask},(${L.t2}*${buildLayout.jtStep})%1073741824),1073741823));${L.pc}=${U.band}(${L.t3},1048575);${L.t4}=${U.rshift}(${L.t3},20);if ${L.t4}~=${L.vm} then ${L.vm}=${L.t4};break;end;`;
         }
         case 'VK_OPAQUE':
           if (ver === 1) return `if ${sC}==${U.band}(${sA},${U.bxor}(${L.vk2},${L.vk1}))then ${L.pc}=${sB};end;`;
@@ -792,89 +726,89 @@ export function buildLuauVmWrapper(encryptedRaw, buildLayout, options = {}) {
         case 'LOAD_BIT32': return `${L.R}[${sA}]=${U.gBit32};`;
         case 'LOAD_TBL': return `${L.R}[${sA}]=${U.gTbl};`;
 
-        // Fused Superinstructions (20 pairs, tail operands dynamically unmasked)
+        // Fused Superinstructions (20 pairs)
         case 'FUSE_LOADK2': {
           const [sA2, sB2] = getTailOperands();
-          return `${L.R}[${sA}]=${getK(sB)};${L.R}[${sA2}]=${getK(sB2)};${L.pc}=${L.pc}+1;`;
+          return `${L.R}[${sA}]=${getK(sB)};${L.R}[${sA2}]=${getK(sB2)};${mbaInc(L.pc, bank)}`;
         }
         case 'FUSE_MOVE2': {
           const [sA2, sB2] = getTailOperands();
-          return `${L.R}[${sA}]=${L.R}[${sB}];${L.R}[${sA2}]=${L.R}[${sB2}];${L.pc}=${L.pc}+1;`;
+          return `${L.R}[${sA}]=${L.R}[${sB}];${L.R}[${sA2}]=${L.R}[${sB2}];${mbaInc(L.pc, bank)}`;
         }
         case 'FUSE_GETF2': {
           const [sA2, sB2, sC2] = getTailOperands();
-          return `${L.R}[${sA}]=${L.R}[${sB}][${getK(sC)}];${L.R}[${sA2}]=${L.R}[${sB2}][${getK(sC2)}];${L.pc}=${L.pc}+1;`;
+          return `${L.R}[${sA}]=${L.R}[${sB}][${getK(sC)}];${L.R}[${sA2}]=${L.R}[${sB2}][${getK(sC2)}];${mbaInc(L.pc, bank)}`;
         }
         case 'FUSE_GETGF_GETF': {
           const [sA2, sB2, sC2] = getTailOperands();
-          return `${L.R}[${sA}]=${U.env}[${getK(sB)}][${getK(sC)}];${L.R}[${sA2}]=${L.R}[${sB2}][${getK(sC2)}];${L.pc}=${L.pc}+1;`;
+          return `${L.R}[${sA}]=${U.env}[${getK(sB)}][${getK(sC)}];${L.R}[${sA2}]=${L.R}[${sB2}][${getK(sC2)}];${mbaInc(L.pc, bank)}`;
         }
         case 'FUSE_SETFK2': {
           const [sA2, sB2, sC2] = getTailOperands();
-          return `${L.R}[${sA}][${getK(sB)}]=${getK(sC)};${L.R}[${sA2}][${getK(sB2)}]=${getK(sC2)};${L.pc}=${L.pc}+1;`;
+          return `${L.R}[${sA}][${getK(sB)}]=${getK(sC)};${L.R}[${sA2}][${getK(sB2)}]=${getK(sC2)};${mbaInc(L.pc, bank)}`;
         }
         case 'FUSE_GETF_SETF': {
           const [sA2, sB2, sC2] = getTailOperands();
-          return `${L.R}[${sA}]=${L.R}[${sB}][${getK(sC)}];${L.R}[${sA2}][${getK(sB2)}]=${L.R}[${sC2}];${L.pc}=${L.pc}+1;`;
+          return `${L.R}[${sA}]=${L.R}[${sB}][${getK(sC)}];${L.R}[${sA2}][${getK(sB2)}]=${L.R}[${sC2}];${mbaInc(L.pc, bank)}`;
         }
         case 'FUSE_GETF_SELF': {
           const [sA2, sB2, sC2] = getTailOperands();
-          return `${L.R}[${sA}]=${L.R}[${sB}][${getK(sC)}];${L.t1}=${L.R}[${sB2}];${L.t2}=${sA2};${L.R}[${L.t2}+1]=${L.t1};${L.R}[${L.t2}]=${L.t1}[${getK(sC2)}];${L.pc}=${L.pc}+1;`;
+          return `${L.R}[${sA}]=${L.R}[${sB}][${getK(sC)}];${L.t1}=${L.R}[${sB2}];${L.t2}=${sA2};${L.R}[${L.t2}+1]=${L.t1};${L.R}[${L.t2}]=${L.t1}[${getK(sC2)}];${mbaInc(L.pc, bank)}`;
         }
         case 'FUSE_NEWT_SETFK': {
           const [sA2, sB2, sC2] = getTailOperands();
-          return `${L.R}[${sA}]={};${L.R}[${sA2}][${getK(sB2)}]=${getK(sC2)};${L.pc}=${L.pc}+1;`;
+          return `${L.R}[${sA}]={};${L.R}[${sA2}][${getK(sB2)}]=${getK(sC2)};${mbaInc(L.pc, bank)}`;
         }
         case 'FUSE_LOADN2': {
           const [sA2, sB2, sC2] = getTailOperands();
-          return `${L.R}[${sA}]=${U.bxor}(${sB},${L.vk1},${L.vk2})-${sC};${L.R}[${sA2}]=${U.bxor}(${sB2},${L.vk1},${L.vk2})-${sC2};${L.pc}=${L.pc}+1;`;
+          return `${L.R}[${sA}]=${U.bxor}(${sB},${L.vk1},${L.vk2})-${sC};${L.R}[${sA2}]=${U.bxor}(${sB2},${L.vk1},${L.vk2})-${sC2};${mbaInc(L.pc, bank)}`;
         }
         case 'FUSE_GETF_CALL1': {
           const [sA2, sB2, sC2] = getTailOperands();
-          return `${L.R}[${sA}]=${L.R}[${sB}][${getK(sC)}];${L.t1}=${sA2};${L.t2}=${sB2};${L.t3}=${sC2};${L.pc}=${L.pc}+1;${L.R}[${L.t1}]=${L.R}[${L.t2}](${L.R}[${L.t3}]);`;
+          return `${L.R}[${sA}]=${L.R}[${sB}][${getK(sC)}];${L.t1}=${sA2};${L.t2}=${sB2};${L.t3}=${sC2};${mbaInc(L.pc, bank)}${L.R}[${L.t1}]=${L.R}[${L.t2}](${L.R}[${L.t3}]);`;
         }
         case 'FUSE_LOADK_SETF': {
           const [sA2, sB2, sC2] = getTailOperands();
-          return `${L.R}[${sA}]=${getK(sB)};${L.R}[${sA2}][${getK(sB2)}]=${L.R}[${sC2}];${L.pc}=${L.pc}+1;`;
+          return `${L.R}[${sA}]=${getK(sB)};${L.R}[${sA2}][${getK(sB2)}]=${L.R}[${sC2}];${mbaInc(L.pc, bank)}`;
         }
         case 'FUSE_GETF_GETT': {
           const [sA2, sB2, sC2] = getTailOperands();
-          return `${L.R}[${sA}]=${L.R}[${sB}][${getK(sC)}];${L.R}[${sA2}]=${L.R}[${sB2}][${L.R}[${sC2}]];${L.pc}=${L.pc}+1;`;
+          return `${L.R}[${sA}]=${L.R}[${sB}][${getK(sC)}];${L.R}[${sA2}]=${L.R}[${sB2}][${L.R}[${sC2}]];${mbaInc(L.pc, bank)}`;
         }
         case 'FUSE_SELF_CALL1': {
           const [sA2, sB2, sC2] = getTailOperands();
-          return `${L.t1}=${L.R}[${sB}];${L.R}[${sA}+1]=${L.t1};${L.R}[${sA}]=${L.t1}[${getK(sC)}];${L.t2}=${sA2};${L.t3}=${sB2};${L.t4}=${sC2};${L.pc}=${L.pc}+1;${L.R}[${L.t2}]=${L.R}[${L.t3}](${L.R}[${L.t4}]);`;
+          return `${L.t1}=${L.R}[${sB}];${L.R}[${sA}+1]=${L.t1};${L.R}[${sA}]=${L.t1}[${getK(sC)}];${L.t2}=${sA2};${L.t3}=${sB2};${L.t4}=${sC2};${mbaInc(L.pc, bank)}${L.R}[${L.t2}]=${L.R}[${L.t3}](${L.R}[${L.t4}]);`;
         }
         case 'FUSE_LOADK_CALL2': {
           const [sA2, sB2, sC2] = getTailOperands();
-          return `${L.R}[${sA}]=${getK(sB)};${L.t1}=${sA2};${L.t2}=${sB2};${L.t3}=${sC2};${L.pc}=${L.pc}+1;if ${L.t3}==0 then ${L.R}[${L.t2}](${L.R}[${L.t2}+1],${L.R}[${L.t2}+2]);else ${L.R}[${L.t1}]=${L.R}[${L.t2}](${L.R}[${L.t2}+1],${L.R}[${L.t2}+2]);end;`;
+          return `${L.R}[${sA}]=${getK(sB)};${L.t1}=${sA2};${L.t2}=${sB2};${L.t3}=${sC2};${mbaInc(L.pc, bank)}if ${L.t3}==0 then ${L.R}[${L.t2}](${L.R}[${L.t2}+1],${L.R}[${L.t2}+2]);else ${L.R}[${L.t1}]=${L.R}[${L.t2}](${L.R}[${L.t2}+1],${L.R}[${L.t2}+2]);end;`;
         }
         case 'FUSE_MOVE_CALL2': {
           const [sA2, sB2, sC2] = getTailOperands();
-          return `${L.R}[${sA}]=${L.R}[${sB}];${L.t1}=${sA2};${L.t2}=${sB2};${L.t3}=${sC2};${L.pc}=${L.pc}+1;if ${L.t3}==0 then ${L.R}[${L.t2}](${L.R}[${L.t2}+1],${L.R}[${L.t2}+2]);else ${L.R}[${L.t1}]=${L.R}[${L.t2}](${L.R}[${L.t2}+1],${L.R}[${L.t2}+2]);end;`;
+          return `${L.R}[${sA}]=${L.R}[${sB}];${L.t1}=${sA2};${L.t2}=${sB2};${L.t3}=${sC2};${mbaInc(L.pc, bank)}if ${L.t3}==0 then ${L.R}[${L.t2}](${L.R}[${L.t2}+1],${L.R}[${L.t2}+2]);else ${L.R}[${L.t1}]=${L.R}[${L.t2}](${L.R}[${L.t2}+1],${L.R}[${L.t2}+2]);end;`;
         }
         case 'FUSE_SETF2': {
           const [sA2, sB2, sC2] = getTailOperands();
-          return `${L.R}[${sA}][${getK(sB)}]=${L.R}[${sC}];${L.R}[${sA2}][${getK(sB2)}]=${L.R}[${sC2}];${L.pc}=${L.pc}+1;`;
+          return `${L.R}[${sA}][${getK(sB)}]=${L.R}[${sC}];${L.R}[${sA2}][${getK(sB2)}]=${L.R}[${sC2}];${mbaInc(L.pc, bank)}`;
         }
         case 'FUSE_GETT_GETF': {
           const [sA2, sB2, sC2] = getTailOperands();
-          return `${L.R}[${sA}]=${L.R}[${sB}][${L.R}[${sC}]];${L.R}[${sA2}]=${L.R}[${sB2}][${getK(sC2)}];${L.pc}=${L.pc}+1;`;
+          return `${L.R}[${sA}]=${L.R}[${sB}][${L.R}[${sC}]];${L.R}[${sA2}]=${L.R}[${sB2}][${getK(sC2)}];${mbaInc(L.pc, bank)}`;
         }
         case 'FUSE_LOADK_CALL1': {
           const [sA2, sB2, sC2] = getTailOperands();
-          return `${L.R}[${sA}]=${getK(sB)};${L.t1}=${sA2};${L.t2}=${sB2};${L.t3}=${sC2};${L.pc}=${L.pc}+1;${L.R}[${L.t1}]=${L.R}[${L.t2}](${L.R}[${L.t3}]);`;
+          return `${L.R}[${sA}]=${getK(sB)};${L.t1}=${sA2};${L.t2}=${sB2};${L.t3}=${sC2};${mbaInc(L.pc, bank)}${L.R}[${L.t1}]=${L.R}[${L.t2}](${L.R}[${L.t3}]);`;
         }
         case 'FUSE_MOVE_CALL1': {
           const [sA2, sB2, sC2] = getTailOperands();
-          return `${L.R}[${sA}]=${L.R}[${sB}];${L.t1}=${sA2};${L.t2}=${sB2};${L.t3}=${sC2};${L.pc}=${L.pc}+1;${L.R}[${L.t1}]=${L.R}[${L.t2}](${L.R}[${L.t3}]);`;
+          return `${L.R}[${sA}]=${L.R}[${sB}];${L.t1}=${sA2};${L.t2}=${sB2};${L.t3}=${sC2};${mbaInc(L.pc, bank)}${L.R}[${L.t1}]=${L.R}[${L.t2}](${L.R}[${L.t3}]);`;
         }
         case 'FUSE_GAME_SELF': {
           const [sA2, sB2, sC2] = getTailOperands();
-          return `${L.R}[${sA}]=${U.gGame};${L.t1}=${L.R}[${sB2}];${L.t2}=${sA2};${L.R}[${L.t2}+1]=${L.t1};${L.R}[${L.t2}]=${L.t1}[${getK(sC2)}];${L.pc}=${L.pc}+1;`;
+          return `${L.R}[${sA}]=${U.gGame};${L.t1}=${L.R}[${sB2}];${L.t2}=${sA2};${L.R}[${L.t2}+1]=${L.t1};${L.R}[${L.t2}]=${L.t1}[${getK(sC2)}];${mbaInc(L.pc, bank)}`;
         }
 
-        // Standard Register-VM Opcodes (ALL constant reads use lazy Vault getK; 3 polymorphic variants)
+        // Standard Register-VM Opcodes
         case 'LOADK':
           if (ver === 1) return `${L.t1}=${getK(sB)};${L.R}[${sA}]=${L.t1};`;
           if (ver === 2) return `${L.t2}=${sA};${L.R}[${L.t2}]=${getK(sB)};`;
@@ -882,7 +816,7 @@ export function buildLuauVmWrapper(encryptedRaw, buildLayout, options = {}) {
         case 'LOADNIL':
           return `for ${L.i}=${sA},${sA}+${sB}-1 do ${L.R}[${L.i}]=nil;end;`;
         case 'LOADBOOL':
-          return `${L.R}[${sA}]=(${sB}~=0);if ${sC}~=0 then ${L.pc}=${L.pc}+1;end;`;
+          return `${L.R}[${sA}]=(${sB}~=0);if ${sC}~=0 then ${mbaInc(L.pc, bank)}end;`;
         case 'MOVE':
           if (ver === 1) return `${L.t1}=${L.R}[${sB}];${L.R}[${sA}]=${L.t1};`;
           if (ver === 2) return `${L.t2}=${sA};${L.R}[${L.t2}]=${L.R}[${sB}];`;
@@ -964,7 +898,8 @@ export function buildLuauVmWrapper(encryptedRaw, buildLayout, options = {}) {
           if (ver === 2) return `${L.t2}=${L.R}[${sC}];${L.R}[${sA}]=${L.R}[${sB}]/${L.t2};`;
           return `${L.R}[${sA}]=${L.R}[${sB}]/${L.R}[${sC}];`;
         case 'IDIV':
-          return `${L.R}[${sA}]=${U.mfloor}(${L.R}[${sB}]/${L.R}[${sC}]);`;
+          // Native Luau // operator (supports both numbers and __idiv metamethod)
+          return `${L.R}[${sA}]=${L.R}[${sB}]//${L.R}[${sC}];`;
         case 'MOD':
           if (ver === 1) return `${L.t1}=${L.R}[${sB}];${L.R}[${sA}]=${L.t1}%${L.R}[${sC}];`;
           if (ver === 2) return `${L.t2}=${L.R}[${sC}];${L.R}[${sA}]=${L.R}[${sB}]%${L.t2};`;
@@ -1108,7 +1043,8 @@ export function buildLuauVmWrapper(encryptedRaw, buildLayout, options = {}) {
         case 'FORLOOP':
           return `${L.t1}=${L.R}[${sA}+2];${L.t2}=${L.R}[${sA}]+${L.t1};${L.R}[${sA}]=${L.t2};if(${L.t1}>=0 and ${L.t2}<=${L.R}[${sA}+1])or(${L.t1}<0 and ${L.t2}>=${L.R}[${sA}+1])then ${L.R}[${sA}+3]=${L.t2};${L.pc}=${sB};end;`;
         case 'FORGPREP':
-          return `if ${U.type}(${L.R}[${sA}])==${U.type}(${L.R})then ${L.t1}=${U.getmt}(${L.R}[${sA}]);if ${U.type}(${L.t1})==${U.type}(${L.R})and ${L.t1}[${U.sIter}]then ${L.R}[${sA}],${L.R}[${sA}+1],${L.R}[${sA}+2]=${L.t1}[${U.sIter}](${L.R}[${sA}]);elseif not(${U.type}(${L.t1})==${U.type}(${L.R})and ${L.t1}[${U.sCall}])then ${L.R}[${sA}+1]=${L.R}[${sA}];${L.R}[${sA}]=${U.next};${L.R}[${sA}+2]=nil;end;end;${L.pc}=${sB};`;
+          // Luau generalized iteration: supports table, userdata with __iter, and locked metatables
+          return `${L.t2}=${U.type}(${L.R}[${sA}]);if ${L.t2}==${U.type}(${L.R})or ${L.t2}==${U.sUdata} then ${L.t1}=${U.getmt}(${L.R}[${sA}]);if ${U.type}(${L.t1})==${U.type}(${L.R})and ${L.t1}[${U.sIter}]then ${L.R}[${sA}],${L.R}[${sA}+1],${L.R}[${sA}+2]=${L.t1}[${U.sIter}](${L.R}[${sA}]);elseif ${L.t2}==${U.type}(${L.R})and not(${U.type}(${L.t1})==${U.type}(${L.R})and ${L.t1}[${U.sCall}])then ${L.R}[${sA}+1]=${L.R}[${sA}];${L.R}[${sA}]=${U.next};${L.R}[${sA}+2]=nil;end;end;${L.pc}=${sB};`;
         case 'FORGLOOP':
           return `${L.t1}=${U.tpack}(${L.R}[${sA}](${L.R}[${sA}+1],${L.R}[${sA}+2]));if ${L.t1}[1]~=nil then ${L.R}[${sA}+2]=${L.t1}[1];for ${L.i}=1,${sC} do ${L.R}[${sA}+2+${L.i}]=${L.t1}[${L.i}];end;${L.pc}=${sB};end;`;
         default:
@@ -1176,7 +1112,37 @@ export function buildLuauVmWrapper(encryptedRaw, buildLayout, options = {}) {
           const u0 = `${invOp(bank.fetchSign[1])}${dVars[bank.fetchDeltaPerm[0]]}`;
           const u1 = `${invOp(bank.fetchSign[2])}${dVars[bank.fetchDeltaPerm[1]]}`;
           const u2 = `${invOp(bank.fetchSign[3])}${dVars[bank.fetchDeltaPerm[2]]}`;
-          return `${kw} ${L.vm}==${bank.stateId} then while true do ${L.op}=${opCol}[${L.pc}];if ${L.op}==nil then return;end;${L.op}=${L.op}${uOp};${L.A}=${p0Col}[${L.pc}]${u0};${L.B}=${p1Col}[${L.pc}]${u1};${L.C}=${p2Col}[${L.pc}]${u2};${L.pc}=${L.pc}+1;${tree}end;`;
+
+          const bankBlkStep = emitStreamStepLua(
+            L.blkK,
+            bank.blkCipher,
+            U.bxor,
+            U.band,
+            U.lshift,
+            U.rshift,
+            M.cM29,
+            M.cMask29,
+          );
+          const blkUnmaskLane = (varName, physCol) => {
+            const sh = bank.blkShifts[physCol];
+            const expr =
+              sh === 0
+                ? `${U.band}(${L.blkK},${M.c255})`
+                : `${U.band}(${U.rshift}(${L.blkK},${sh}),${M.c255})`;
+            return `${varName}=${varName}${invOp(bank.blkSigns[physCol])}${expr};`;
+          };
+          const onTheFlyBlk = [
+            `if ${L.blkRem}>0 then `,
+            `${L.blkRem}=${L.blkRem}-1;`,
+            bankBlkStep,
+            blkUnmaskLane(L.op, bank.colPerm[0]),
+            blkUnmaskLane(L.A, bank.colPerm[1]),
+            blkUnmaskLane(L.B, bank.colPerm[2]),
+            blkUnmaskLane(L.C, bank.colPerm[3]),
+            `end;`,
+          ].join('');
+
+          return `${kw} ${L.vm}==${bank.stateId} then while true do if ${L.uOp} then ${L.op}=${L.uOp};${L.uOp}=nil;else ${L.op}=${opCol}[${L.pc}];if ${L.op}==nil then return;end;${L.A}=${p0Col}[${L.pc}];${L.B}=${p1Col}[${L.pc}];${L.C}=${p2Col}[${L.pc}];${onTheFlyBlk}${L.op}=${L.op}${uOp};${L.A}=${L.A}${u0};${L.B}=${L.B}${u1};${L.C}=${L.C}${u2};${mbaInc(L.pc, bank)}end;${tree}end;`;
         })
         .join('') + 'else return;end;';
 
@@ -1202,7 +1168,7 @@ export function buildLuauVmWrapper(encryptedRaw, buildLayout, options = {}) {
       `${U.bwriteu8}(${L.bl},${L.dj},${U.kStrInvSbox}[${U.bxor}(${L.enc},${L.dks})]);`,
       `${L.prv}=${L.enc};`,
       `end;`,
-      `${L.dec}=${U.fnCore}(${M_READ},${L.bl},false);`,
+      `${L.dec}=${U.fnCore}(${M_READ},${L.bl});`,
       `${U.bfill}(${L.bl},0,0);`,
       `${L.proto}[${S.blob}]=nil;${L.proto}[${S.blobSalt}]=nil;`,
       `${U.kProtoCache}[${L.proto}]=${L.dec};`,
@@ -1235,25 +1201,47 @@ export function buildLuauVmWrapper(encryptedRaw, buildLayout, options = {}) {
       `end;`,
     ].join('');
 
-    return [
-      `function(${L.proto},${L.upvals},${L.parentVk})`,
-      lazyUnpackBlock,
-      `local ${L.K},${L.SB},${L.sOff},${L.sLen},${L.sSalt},${L.JT},${L.pKey},${L.c0},${L.c1},${L.c2},${L.c3},${L.protos},${L.numParams},${L.isVararg},${L.maxReg},${L.regBase},${L.entryVm}=${L.proto}[${S.K}],${L.proto}[${S.SB}],${L.proto}[${S.sOff}],${L.proto}[${S.sLen}],${L.proto}[${S.sSalt}],${L.proto}[${S.JT}],${L.proto}[${S.pKey}],${L.proto}[${S.c0}],${L.proto}[${S.c1}],${L.proto}[${S.c2}],${L.proto}[${S.c3}],${L.proto}[${S.protos}],${L.proto}[${S.numParams}],${L.proto}[${S.isVararg}],${L.proto}[${S.maxReg}],${L.proto}[${S.regBase}],${L.proto}[${S.entryVm}];`,
-      `return function(...)`,
+    const innerExecBody = [
       `local ${L.R}=${U.tcreate}(${L.maxReg}+4);`,
+      `local ${L.scK},${L.scV}={},{}`,
       `local ${L.args},${L.varargs};`,
       `local ${L.varargCount},${L.pc},${L.top},${L.vm}=0,1,0,${L.entryVm};`,
       `local ${L.vk1}=${U.bxor}(${U.kVKey},(${L.pKey}*${buildLayout.vkInitMul})%${M.cM29});`,
       `local ${L.vk2}=${U.bxor}(${U.kVKey2},(${L.pKey}*${buildLayout.vk2InitMul})%${M.cM29});`,
       `local ${L.dOp},${L.d0},${L.d1},${L.d2};${updateFetchDeltasLua}`,
+      `local ${L.blkK},${L.blkRem},${L.uOp}=0,0,nil;`,
       `local ${L.op},${L.A},${L.B},${L.C},${L.i},${L.t1},${L.t2},${L.t3},${L.t4};`,
       paramBindBlock,
       `while true do ${bankLoopLua}end;`,
-      `end;end`,
+    ].join('');
+
+    // Boundary Error Masking: protects callbacks/coroutines/events without adding pcall overhead to inner VM calls
+    const returnClosureLua =
+      options.errorMasking !== false
+        ? [
+            `local function ${L.execFn}(...)${innerExecBody}end;`,
+            `return function(...)`,
+            `local ${L.th}=${U.coRun}();`,
+            `if ${U.kThreadGuard}[${L.th}] then return ${L.execFn}(...);end;`,
+            `${U.kThreadGuard}[${L.th}]=true;`,
+            `local ${L.rP}=${U.tpack}(${U.pcall}(${L.execFn},...));`,
+            `${U.kThreadGuard}[${L.th}]=nil;`,
+            `if ${L.rP}[1] then return ${U.tunpack}(${L.rP},2,${L.rP}.n);end;`,
+            `${U.fnCore}(${M_ERR},${L.rP}[2]);`,
+            `end;`,
+          ].join('')
+        : `return function(...)${innerExecBody}end;`;
+
+    return [
+      `function(${L.proto},${L.upvals},${L.parentVk})`,
+      lazyUnpackBlock,
+      `local ${L.K},${L.SB},${L.sOff},${L.sLen},${L.sSalt},${L.JT},${L.pKey},${L.c0},${L.c1},${L.c2},${L.c3},${L.protos},${L.numParams},${L.isVararg},${L.maxReg},${L.regBase},${L.entryVm}=${L.proto}[${S.K}],${L.proto}[${S.SB}],${L.proto}[${S.sOff}],${L.proto}[${S.sLen}],${L.proto}[${S.sSalt}],${L.proto}[${S.JT}],${L.proto}[${S.pKey}],${L.proto}[${S.c0}],${L.proto}[${S.c1}],${L.proto}[${S.c2}],${L.proto}[${S.c3}],${L.proto}[${S.protos}],${L.proto}[${S.numParams}],${L.proto}[${S.isVararg}],${L.proto}[${S.maxReg}],${L.proto}[${S.regBase}],${L.proto}[${S.entryVm}];`,
+      returnClosureLua,
+      `end`,
     ].join('');
   })();
 
-  // 3) Full Boot CFF (20 real states + 4 scattered payload staging states + graph-coupled decoys; zero RC4)
+  // 3) Data-Dependent Boot CFF (Zero static opaque predicates; transitions derived from live hashes)
   const decoyCffCount = Math.max(8, profile.decoyCffStates ?? 8);
   const totalStates = 20 + decoyCffCount;
   const uniqueStates = [];
@@ -1303,6 +1291,10 @@ export function buildLuauVmWrapper(encryptedRaw, buildLayout, options = {}) {
   ]);
   const lp = () => createAlphaPool(rng, outerUsed);
 
+  // Data-dependent transition helper: nextState = bxor(band(runtimeVal, 255), targetState ^ (expectedVal & 255))
+  const dynJump = (valExpr, expectedVal, targetSt) =>
+    `${B.cSt}=${U.bxor}(${U.band}(${valExpr},${M.c255}),${(targetSt ^ (expectedVal & 255)) >>> 0});`;
+
   const buildB85Body = (() => {
     const p = lp();
     const ex = p(), cd = p(), n = p(), c = p(), st = p(), j = p();
@@ -1333,14 +1325,14 @@ export function buildLuauVmWrapper(encryptedRaw, buildLayout, options = {}) {
       `for ${i}=1,#${t} do `,
       `local ${s}=${t}[${i}][2];`,
       `${B.bSlices}[#${B.bSlices}+1]=${t}[${i}];`,
-      `for ${j}=1,#${s} do ${B.bMHash}=(${B.bMHash}*${mHashMul}+${B.bSb}(${s},${j})+${j})%${M.cM32};end;`,
+      `for ${j}=1,#${s} do ${B.bMHash}=(${B.bMHash}*${mHashMul}+${U.sbyte}(${s},${j})+${j})%${M.cM32};end;`,
       `end;`,
       setPart,
       `${B.cSt}=${nextSt};`,
     ].join('');
   }
 
-  // ST_MANIFEST_DEC: Base85 decode + 4-lane pure-math stream cipher + CBC (zero RC4)
+  // ST_MANIFEST_DEC: unpacks Roblox globals & hidden strings + initializes weak caches
   const manifestDecBody = (() => {
     const p = lp();
     const bm = p(), mb = p(), ml = p(), sp = p(), ln = p();
@@ -1353,7 +1345,7 @@ export function buildLuauVmWrapper(encryptedRaw, buildLayout, options = {}) {
       `local ${mb},${ml}={},0;`,
       `local ${sp},${ln}=1,#${bm};`,
       `while ${sp}+4<=${ln} do `,
-      `local ${x1},${x2},${x3},${x4},${x5}=${B.bSb}(${bm},${sp},${sp}+4);`,
+      `local ${x1},${x2},${x3},${x4},${x5}=${U.sbyte}(${bm},${sp},${sp}+4);`,
       `local ${v}=${B.bMap}[${x1}]+${B.bMap}[${x2}]*${M.c85}+${B.bMap}[${x3}]*${M.c85_2}+${B.bMap}[${x4}]*${M.c85_3}+${B.bMap}[${x5}]*${M.c85_4};`,
       `local ${r}=${v}%${M.c256};${mb}[${ml}+1]=${r};${v}=(${v}-${r})/${M.c256};`,
       `${r}=${v}%${M.c256};${mb}[${ml}+2]=${r};${v}=(${v}-${r})/${M.c256};`,
@@ -1362,7 +1354,7 @@ export function buildLuauVmWrapper(encryptedRaw, buildLayout, options = {}) {
       `end;`,
       `if ${sp}<=${ln} then `,
       `local ${v},${mu}=0,1;`,
-      `for ${k}=${sp},${ln} do ${v}=${v}+${B.bMap}[${B.bSb}(${bm},${k})]*${mu};${mu}=${mu}*${M.c85};end;`,
+      `for ${k}=${sp},${ln} do ${v}=${v}+${B.bMap}[${U.sbyte}(${bm},${k})]*${mu};${mu}=${mu}*${M.c85};end;`,
       `for ${k}=1,${ln}-${sp} do local ${r}=${v}%${M.c256};${ml}=${ml}+1;${mb}[${ml}]=${r};${v}=(${v}-${r})/${M.c256};end;`,
       `end;`,
       `local ${sa}=(${apiMeta.apiSeed}+${B.bMHash})%${M.cM32};`,
@@ -1385,20 +1377,20 @@ export function buildLuauVmWrapper(encryptedRaw, buildLayout, options = {}) {
       `while ${ix}<=${ml} do `,
       `local ${tp},${sl}=${mb}[${ix}],${mb}[${ix}+1];${ix}=${ix}+2;`,
       `local ${l1}=${mb}[${ix}];${ix}=${ix}+1;`,
-      `local ${s1}="";for ${k}=0,${l1}-1 do ${s1}=${s1}..${B.bSc}(${mb}[${ix}+${k}]);end;${ix}=${ix}+${l1};`,
+      `local ${s1}="";for ${k}=0,${l1}-1 do ${s1}=${s1}..${U.schar}(${mb}[${ix}+${k}]);end;${ix}=${ix}+${l1};`,
       `if ${tp}==${apiMeta.tpGlobal} then ${ba}[${sl}]=${U.env}[${s1}];`,
       `elseif ${tp}==${apiMeta.tpLib} then `,
       `local ${l2}=${mb}[${ix}];${ix}=${ix}+1;`,
-      `local ${s2}="";for ${k}=0,${l2}-1 do ${s2}=${s2}..${B.bSc}(${mb}[${ix}+${k}]);end;${ix}=${ix}+${l2};`,
+      `local ${s2}="";for ${k}=0,${l2}-1 do ${s2}=${s2}..${U.schar}(${mb}[${ix}+${k}]);end;${ix}=${ix}+${l2};`,
       `local ${lb}=${U.env}[${s1}];if ${lb} then ${ba}[${sl}]=${lb}[${s2}];end;`,
       `else ${ba}[${sl}]=${s1};end;`,
       `end;`,
-      `${U.bxor},${U.band},${U.rshift},${U.lshift},${U.lrotate},${U.bcreate},${U.breadu8},${U.bwriteu8},${U.bwriteu32},${U.breadf64},${U.bfill},${U.bcopy},${U.blen},${U.breadstr}=${ba}[${AK.bxor}],${ba}[${AK.band}],${ba}[${AK.rshift}],${ba}[${AK.lshift}],${ba}[${AK.lrotate}],${ba}[${AK.bcreate}],${ba}[${AK.breadu8}],${ba}[${AK.bwriteu8}],${ba}[${AK.bwriteu32}],${ba}[${AK.breadf64}],${ba}[${AK.bfill}],${ba}[${AK.bcopy}],${ba}[${AK.blen}],${ba}[${AK.breadstr}];`,
-      `${U.tunpack},${U.tpack},${U.tcreate},${U.tclear},${U.mfloor},${U.schar},${U.sbyte},${U.sgsub},${U.tonum},${U.tostr},${U.type},${U.getmt},${U.next},${U.pcall},${U.error},${U.dbgInfo}=${ba}[${AK.tunpack}],${ba}[${AK.tpack}],${ba}[${AK.tcreate}],${ba}[${AK.tclear}],${ba}[${AK.mfloor}],${ba}[${AK.schar}],${ba}[${AK.sbyte}],${ba}[${AK.sgsub}],${ba}[${AK.tonum}],${ba}[${AK.tostr}],${ba}[${AK.type}],${ba}[${AK.getmt}],${ba}[${AK.next}],${ba}[${AK.pcall}],${ba}[${AK.error}],${ba}[${AK.dbgInfo}];`,
       `${U.gGame},${U.gWs},${U.gInst},${U.gV3},${U.gCf},${U.gC3},${U.gU2},${U.gTi},${U.gEnum},${U.gTask},${U.gMath},${U.gStr},${U.gBit32},${U.gTbl}=${ba}[${AK.gGame}],${ba}[${AK.gWs}],${ba}[${AK.gInst}],${ba}[${AK.gV3}],${ba}[${AK.gCf}],${ba}[${AK.gC3}],${ba}[${AK.gU2}],${ba}[${AK.gTi}],${ba}[${AK.gEnum}],${ba}[${AK.gTask}],${ba}[${AK.gMath}],${ba}[${AK.gStr}],${ba}[${AK.gBit32}],${ba}[${AK.gTbl}];`,
-      `${U.sIter},${U.sCall},${U.sErrPat},${U.sErrTag},${U.dBor},${U.dBnot},${U.dRrot}=${ba}[${AK.sIter}],${ba}[${AK.sCall}],${ba}[${AK.sErrPat}],${ba}[${AK.sErrTag}],${ba}[${AK.dBor}],${ba}[${AK.dBnot}],${ba}[${AK.dRrot}];`,
+      `${U.sIter},${U.sCall},${U.sErrPat},${U.sErrTag},${U.sWeakK},${U.sUdata}=${ba}[${AK.sIter}],${ba}[${AK.sCall}],${ba}[${AK.sErrPat}],${ba}[${AK.sErrTag}],${ba}[${AK.sWeakK}],${ba}[${AK.sUdata}];`,
+      `${U.kProtoCache}=${U.setmt}({},{__mode=${U.sWeakK}});`,
+      `${U.kThreadGuard}=${U.setmt}({},{__mode=${U.sWeakK}});`,
       `${U.tclear}(${ba});${U.tclear}(${mb});`,
-      `${B.cSt}=${ST_ALLOC_BUF};`,
+      dynJump(B.bMHash, mHash, ST_ALLOC_BUF),
     ].join('');
   })();
 
@@ -1424,7 +1416,6 @@ export function buildLuauVmWrapper(encryptedRaw, buildLayout, options = {}) {
     ].join('');
   }
 
-  // ST_DECRYPT: Custom 4-Lane ARX-SBox + CBC Outer Decryption (replaces standard RC4)
   const outerDecryptBody = (() => {
     const p = lp();
     const oa = p(), ob = p(), ol = p(), od = p();
@@ -1444,37 +1435,44 @@ export function buildLuauVmWrapper(encryptedRaw, buildLayout, options = {}) {
     ].join('');
   })();
 
-  const cClosureProbeLua =
-    options.antiTamper !== false
-      ? [
-          `${B.c3}=${B.bSchar};${B.bSchar}=nil;`,
-          `${B.c4}={${U.bxor},${U.breadu8},${U.sbyte}};`,
-          `for ${B.cI}=1,3 do `,
-          `if not ${U.dbgInfo} then ${B.c5}=${U.bxor}(${sigEnc},${sigMask});`,
-          `else ${B.c6}=${U.dbgInfo}(${B.c4}[${B.cI}],${B.c3});`,
-          `if ${U.type}(${B.c6})~=${U.type}(${B.c3})then ${B.c5}=0;`,
-          `else ${B.p1},${B.p2},${B.p3}=${U.sbyte}(${B.c6},1,3);`,
-          `${B.c5}=${U.bxor}((${B.p1} or 0)*${M.c65k}+(${B.p2} or 0)*${M.c256}+(${B.p3} or 0),${U.lshift}(#${B.c6},24));`,
-          `end;end;`,
-          `${B.c2}=${U.lrotate}((${U.bxor}(${B.c2},${B.c5})*${buildLayout.arxMul})%${M.cM32},${buildLayout.arxRot1});`,
-          `end;${U.tclear}(${B.c4});`,
-        ].join('')
-      : [
-          `${B.bSchar}=nil;${B.c5}=${U.bxor}(${sigEnc},${sigMask});`,
-          `for ${B.cI}=1,3 do `,
-          `${B.c2}=${U.lrotate}((${U.bxor}(${B.c2},${B.c5})*${buildLayout.arxMul})%${M.cM32},${buildLayout.arxRot1});`,
-          `end;`,
-        ].join('');
+  // Expanded 8-function C-closure probe + behavioral pcall(error, tbl, 0) verification
+  const cClosureProbeLua = (() => {
+    const p = lp();
+    const snt = p(), ok = p(), er = p();
+    const initProbes = `${U.cProbes}={${U.bxor},${U.breadu8},${U.sbyte},${U.pcall},${U.error},${U.tunpack},${U.breadstr},${U.getmt}};`;
+    if (options.antiTamper !== false) {
+      return [
+        initProbes,
+        `for ${B.cI}=1,8 do `,
+        `if not ${U.dbgInfo} then ${B.c5}=${U.bxor}(${sigEnc},${sigMask});`,
+        `else ${B.c6}=${U.dbgInfo}(${U.cProbes}[${B.cI}],${U.sS});`,
+        `if ${U.type}(${B.c6})~=${U.type}(${U.sS})then ${B.c5}=0;`,
+        `else ${B.p1},${B.p2},${B.p3}=${U.sbyte}(${B.c6},1,3);`,
+        `${B.c5}=${U.bxor}((${B.p1} or 0)*${M.c65k}+(${B.p2} or 0)*${M.c256}+(${B.p3} or 0),${U.lshift}(#${B.c6},24));`,
+        `end;end;`,
+        `${B.c2}=${U.lrotate}((${U.bxor}(${B.c2},${B.c5})*${buildLayout.arxMul})%${M.cM32},${buildLayout.arxRot1});`,
+        `end;`,
+        `local ${snt}={};local ${ok},${er}=${U.pcall}(${U.error},${snt},0);`,
+        `${B.c5}=(not ${ok} and ${er}==${snt}) and ${buildLayout.behavToken} or 0;`,
+        `${B.c2}=${U.lrotate}((${U.bxor}(${B.c2},${B.c5})*${buildLayout.arxMul})%${M.cM32},${buildLayout.arxRot1});`,
+      ].join('');
+    }
+    return [
+      initProbes,
+      `${B.c5}=${U.bxor}(${sigEnc},${sigMask});`,
+      `for ${B.cI}=1,8 do `,
+      `${B.c2}=${U.lrotate}((${U.bxor}(${B.c2},${B.c5})*${buildLayout.arxMul})%${M.cM32},${buildLayout.arxRot1});`,
+      `end;`,
+      `${B.c2}=${U.lrotate}((${U.bxor}(${B.c2},${buildLayout.behavToken})*${buildLayout.arxMul})%${M.cM32},${buildLayout.arxRot1});`,
+    ].join('');
+  })();
 
-  const divert = (condExpr, decoySt, realNextSt) =>
-    `if ${condExpr} then ${B.cSt}=${decoySt};else ${B.cSt}=${realNextSt};end;`;
+  // Inline Root Prototype Deserializer inside ST_DESERIALIZE (decoupled from Child Deserializer)
+  const rootDeserializeBody = `${buildDeserializeBody(B.bBytes, true, lp())}${dynJump(U.kPmix, buildLayout.protoMix, ST_FINAL_KEYS)}`;
 
   const runStateBody = (() => {
     const p = lp();
-    const fnRun = p(), resRun = p();
-    if (options.errorMasking !== false) {
-      return `local ${fnRun}=${U.fnVm}(${U.kMain},{});${U.kMain}=nil;local ${resRun}=${U.tpack}(${U.pcall}(${fnRun},...));if ${resRun}[1] then return ${U.tunpack}(${resRun},2,${resRun}.n);end;${U.fnCore}(${M_ERR},${resRun}[2]);${B.cSt}=${ST_DONE};`;
-    }
+    const fnRun = p();
     return `local ${fnRun}=${U.fnVm}(${U.kMain},{});${U.kMain}=nil;return ${fnRun}(...);`;
   })();
 
@@ -1497,11 +1495,11 @@ export function buildLuauVmWrapper(encryptedRaw, buildLayout, options = {}) {
     },
     {
       id: ST_LOAD_REST,
-      body: `${B.c1}=${B.bBytes};${buildInlineDecodeSlices(midSlice + 1, payloadSlices.length)}${U.tclear}(${B.bSlices});${U.tclear}(${B.bMap});${B.bSlices}=nil;${B.bMap}=nil;${divert(`${B.bRawLen}<0`, DECOY_STATES[0], ST_BUILD_SBOX)}`,
+      body: `${B.c1}=${B.bBytes};${buildInlineDecodeSlices(midSlice + 1, payloadSlices.length)}${U.tclear}(${B.bSlices});${U.tclear}(${B.bMap});${B.bSlices}=nil;${B.bMap}=nil;${dynJump(`${U.breadu8}(${B.bBytes},${Math.max(0, rawLen - 1)})`, buildLayout.cipherTailByte, ST_BUILD_SBOX)}`,
     },
     {
       id: ST_BUILD_SBOX,
-      body: `${B.c1}=${U.tcreate}(${M.c256});for ${B.cI}=0,${M.c255} do ${B.c1}[${B.cI}]=${B.cI};end;${B.c2}=${buildLayout.sboxSeed};for ${B.cI}=${M.c255},1,-1 do ${B.c2}=(${B.c2}*${buildLayout.sboxMul}+${buildLayout.sboxInc})%${M.cM32};${B.cJ}=${B.c2}%(${B.cI}+1);${B.c1}[${B.cI}],${B.c1}[${B.cJ}]=${B.c1}[${B.cJ}],${B.c1}[${B.cI}];end;${B.c3}=${U.tcreate}(${M.c256});for ${B.cI}=0,${M.c255} do ${B.c3}[${B.c1}[${B.cI}]]=${B.cI};end;${B.bSbox}=${B.c1};${B.bInvSbox}=${B.c3};${divert(`${U.bxor}(${buildLayout.hookA},${buildLayout.hookB})~=${buildLayout.hookExp}`, DECOY_STATES[1 % DECOY_STATES.length], ST_OUTER_INIT)}`,
+      body: `${B.c1}=${U.tcreate}(${M.c256});for ${B.cI}=0,${M.c255} do ${B.c1}[${B.cI}]=${B.cI};end;${B.c2}=${buildLayout.sboxSeed};for ${B.cI}=${M.c255},1,-1 do ${B.c2}=(${B.c2}*${buildLayout.sboxMul}+${buildLayout.sboxInc})%${M.cM32};${B.cJ}=${B.c2}%(${B.cI}+1);${B.c1}[${B.cI}],${B.c1}[${B.cJ}]=${B.c1}[${B.cJ}],${B.c1}[${B.cI}];end;${B.c3}=${U.tcreate}(${M.c256});for ${B.cI}=0,${M.c255} do ${B.c3}[${B.c1}[${B.cI}]]=${B.cI};end;${B.bSbox}=${B.c1};${B.bInvSbox}=${B.c3};${B.cSt}=${ST_OUTER_INIT};`,
     },
     {
       id: ST_OUTER_INIT,
@@ -1509,24 +1507,21 @@ export function buildLuauVmWrapper(encryptedRaw, buildLayout, options = {}) {
     },
     {
       id: ST_DECRYPT,
-      body: `${outerDecryptBody}${divert(`${U.type}(${B.bBytes})==${U.type}(0)`, DECOY_STATES[2 % DECOY_STATES.length], ST_ARX_LOOP)}`,
+      body: `${outerDecryptBody}${dynJump(B.c4, buildLayout.cipherTailByte, ST_ARX_LOOP)}`,
     },
     {
       id: ST_ARX_LOOP,
-      body: `${B.c1}=${B.bBytes};${B.c2}=${buildLayout.arxSeed};for ${B.cI}=0,${B.bRawLen}-1 do ${B.cJ}=(${U.breadu8}(${B.c1},${B.cI})+((${B.cI}*${buildLayout.arxByteStep})%${M.c256}))%${M.c256};${B.c2}=${U.bxor}(${B.c2},${B.cJ});${B.c2}=(${B.c2}*${buildLayout.arxMul})%${M.cM32};${B.c2}=(${B.c2}+${buildLayout.arxAdd})%${M.cM32};${B.c2}=${U.lrotate}(${B.c2},${buildLayout.arxRot1});end;${B.bHash}=${B.c2};${B.cSt}=${ST_ARX_FIN};`,
+      body: `${B.c1}=${B.bBytes};${B.c2}=${buildLayout.arxSeed};for ${B.cI}=0,${B.bRawLen}-1 do ${B.cJ}=(${U.breadu8}(${B.c1},${B.cI})+((${B.cI}*${buildLayout.arxByteStep})%${M.c256}))%${M.c256};${B.c2}=${U.bxor}(${B.c2},${B.cJ});${B.c2}=(${B.c2}*${buildLayout.arxMul})%${M.cM32};${B.c2}=(${B.c2}+${buildLayout.arxAdd})%${M.cM32};${B.c2}=${U.lrotate}(${B.c2},${buildLayout.arxRot1});end;${B.bHash}=${B.c2};${dynJump(B.bHash, buildLayout.arxLoopHash, ST_ARX_FIN)}`,
     },
     {
       id: ST_ARX_FIN,
-      body: `${B.c2}=${B.bHash};${B.c2}=${U.bxor}(${B.c2},${U.rshift}(${B.c2},${buildLayout.arxShift2}));${B.c2}=(${B.c2}*${buildLayout.arxMul})%${M.cM32};${B.c2}=${U.bxor}(${B.c2},${buildLayout.arxFinalWord});if ${B.c2}==0 then ${B.c2}=${buildLayout.arxFallback};end;${B.bSchar}=${U.schar}(${U.bxor}(${U.band}(${B.c2},${M.c255}),${buildLayout.arxSMask}));${B.c2}=${U.lrotate}((${U.bxor}(${B.c2},${U.bxor}(${buildLayout.hookA},${buildLayout.hookB}))*${buildLayout.arxMul})%${M.cM32},${buildLayout.arxRot1});${B.c3}=${U.sbyte}(${U.schar}(${buildLayout.charProbe}));${B.c2}=${U.lrotate}((${U.bxor}(${B.c2},${B.c3})*${buildLayout.arxMul})%${M.cM32},${buildLayout.arxRot1});${B.bHash}=${B.c2};${divert(`${B.c3}~=${buildLayout.charProbe}`, DECOY_STATES[3 % DECOY_STATES.length], ST_PROBE_C)}`,
+      body: `${B.c2}=${B.bHash};${B.c2}=${U.bxor}(${B.c2},${U.rshift}(${B.c2},${buildLayout.arxShift2}));${B.c2}=(${B.c2}*${buildLayout.arxMul})%${M.cM32};${B.c2}=${U.bxor}(${B.c2},${buildLayout.arxFinalWord});if ${B.c2}==0 then ${B.c2}=${buildLayout.arxFallback};end;${U.sS}=${U.schar}(${U.bxor}(${U.band}(${B.c2},${M.c255}),${buildLayout.arxSMask}));${B.c2}=${U.lrotate}((${U.bxor}(${B.c2},${U.bxor}(${buildLayout.hookA},${buildLayout.hookB}))*${buildLayout.arxMul})%${M.cM32},${buildLayout.arxRot1});${B.c3}=${U.sbyte}(${U.schar}(${buildLayout.charProbe}));${B.c2}=${U.lrotate}((${U.bxor}(${B.c2},${B.c3})*${buildLayout.arxMul})%${M.cM32},${buildLayout.arxRot1});${B.bHash}=${B.c2};${dynJump(B.bHash, buildLayout.arxFinHash, ST_PROBE_C)}`,
     },
     {
       id: ST_PROBE_C,
-      body: `${B.c2}=${B.bHash};${cClosureProbeLua}${B.c2}=${U.bxor}(${B.c2},${buildLayout.hookToken});${B.bHash}=${B.c2};${U.kDispMask}=${U.bxor}(${buildLayout.storedDispMask},${U.band}(${B.c2},${M.c255}));${U.kArgKey}=${U.bxor}(${buildLayout.storedArgKey},${U.band}(${U.rshift}(${B.c2},8),${M.c255}));${U.kPmix}=${buildLayout.protoMixSeed};${U.fnCore}=${coreDispatcherLua};${B.cSt}=${ST_DESERIALIZE};`,
+      body: `${B.c2}=${B.bHash};${cClosureProbeLua}${B.c2}=${U.bxor}(${B.c2},${buildLayout.hookToken});${B.bHash}=${B.c2};${U.kDispMask}=${U.bxor}(${buildLayout.storedDispMask},${U.band}(${B.c2},${M.c255}));${U.kArgKey}=${U.bxor}(${buildLayout.storedArgKey},${U.band}(${U.rshift}(${B.c2},8),${M.c255}));${U.kPmix}=${buildLayout.protoMixSeed};${U.fnCore}=${coreDispatcherLua};${dynJump(B.bHash, buildLayout.integrityHash, ST_DESERIALIZE)}`,
     },
-    {
-      id: ST_DESERIALIZE,
-      body: `${U.kMain}=${U.fnCore}(${M_READ},${B.bBytes},true);${B.cSt}=${ST_FINAL_KEYS};`,
-    },
+    { id: ST_DESERIALIZE, body: rootDeserializeBody },
     {
       id: ST_FINAL_KEYS,
       body: `${B.c2}=${U.bxor}(${B.bHash},${U.kPmix});${B.c3}=((${B.c2}*${buildLayout.arxMul})%${M.cM32}+${buildLayout.arxAdd})%${M.cM32};${U.kStrKey}=${U.bxor}(${buildLayout.storedStrKey},${U.band}(${U.rshift}(${B.c2},16),${M.c255}));${U.kVKey}=${U.band}(${U.bxor}(${buildLayout.storedVKey},${B.c2}),${M.cMask29});${U.kVKey2}=${U.band}(${U.bxor}(${buildLayout.storedVKey2},${B.c3}),${M.cMask29});${B.bStrSeed}=${U.bxor}(${buildLayout.storedStrSboxSeed},${B.c3});${B.bHash}=nil;${U.kPmix}=nil;${B.cSt}=${ST_STR_SBOX};`,
@@ -1558,7 +1553,7 @@ export function buildLuauVmWrapper(encryptedRaw, buildLayout, options = {}) {
       const s = p(), j = p();
       return {
         id: stId,
-        body: `local ${s}="${dB85}";for ${j}=1,#${s} do ${B.bDecoyAcc}=(${B.bDecoyAcc}*${mHashMul}+${B.bSb}(${s},${j})+${j})%${M.cM32};end;if ${B.bDecoyAcc}%2==0 then ${B.cSt}=${altB};else ${B.cSt}=${altA};end;`,
+        body: `local ${s}="${dB85}";for ${j}=1,#${s} do ${B.bDecoyAcc}=(${B.bDecoyAcc}*${mHashMul}+${U.sbyte}(${s},${j})+${j})%${M.cM32};end;if ${B.bDecoyAcc}%2==0 then ${B.cSt}=${altB};else ${B.cSt}=${altA};end;`,
       };
     }
     if (mode === 1) {
@@ -1595,8 +1590,13 @@ export function buildLuauVmWrapper(encryptedRaw, buildLayout, options = {}) {
 
   const cffDispatchTree = buildCffTree(0, allCffSorted.length - 1);
 
+  // Core C-APIs are captured directly as locals (keeps Luau SafeEnv Fastcall & defeats getfenv() proxy hooking)
   const rawBody = [
     `return(function(${U.env},${P.kA},${P.kB},...)`,
+    `local ${U.bxor},${U.band},${U.rshift},${U.lshift},${U.lrotate},${U.dBor},${U.dBnot},${U.dRrot}=bit32.bxor,bit32.band,bit32.rshift,bit32.lshift,bit32.lrotate,bit32.bor,bit32.bnot,bit32.rrotate;`,
+    `local ${U.bcreate},${U.breadu8},${U.bwriteu8},${U.bwriteu32},${U.breadf64},${U.bfill},${U.bcopy},${U.blen},${U.breadstr}=buffer.create,buffer.readu8,buffer.writeu8,buffer.writeu32,buffer.readf64,buffer.fill,buffer.copy,buffer.len,buffer.readstring;`,
+    `local ${U.tunpack},${U.tpack},${U.tcreate},${U.tclear},${U.schar},${U.sbyte},${U.sgsub}=table.unpack,table.pack,table.create,table.clear,string.char,string.byte,string.gsub;`,
+    `local ${U.tonum},${U.tostr},${U.type},${U.getmt},${U.setmt},${U.next},${U.pcall},${U.error},${U.dbgInfo},${U.coRun}=tonumber,tostring,type,getmetatable,setmetatable,next,pcall,error,debug and debug.info,coroutine.running;`,
     `local ${M.c85}=${P.kA}-${delta85};`,
     `local ${M.c85_2}=${M.c85}*${M.c85};`,
     `local ${M.c85_3}=${M.c85_2}*${M.c85};`,
@@ -1608,15 +1608,11 @@ export function buildLuauVmWrapper(encryptedRaw, buildLayout, options = {}) {
     `local ${M.cM32}=${M.c65k}*${M.c65k};`,
     `local ${M.cM29}=${M.cM32}/8;`,
     `local ${M.cMask29}=${M.cM29}-1;`,
-    `local ${B.bSb}="";local ${B.bSc}=${B.bSb}.char;${B.bSb}=${B.bSb}.byte;`,
-    `local ${U.bxor},${U.band},${U.rshift},${U.lshift},${U.lrotate},${U.bcreate},${U.breadu8},${U.bwriteu8},${U.bwriteu32},${U.breadf64},${U.bfill},${U.bcopy},${U.blen},${U.breadstr};`,
-    `local ${U.tunpack},${U.tpack},${U.tcreate},${U.tclear},${U.mfloor},${U.schar},${U.sbyte},${U.sgsub},${U.tonum},${U.tostr},${U.type},${U.getmt},${U.next},${U.pcall},${U.error},${U.dbgInfo};`,
     `local ${U.gGame},${U.gWs},${U.gInst},${U.gV3},${U.gCf},${U.gC3},${U.gU2},${U.gTi},${U.gEnum},${U.gTask},${U.gMath},${U.gStr},${U.gBit32},${U.gTbl};`,
-    `local ${U.sIter},${U.sCall},${U.sErrPat},${U.sErrTag},${U.dBor},${U.dBnot},${U.dRrot};`,
-    `local ${U.kDispMask},${U.kArgKey},${U.kStrKey},${U.kVKey},${U.kVKey2},${U.kStrInvSbox},${U.kPmix},${U.kMain};`,
-    `local ${U.kProtoCache}={};`,
+    `local ${U.sIter},${U.sCall},${U.sErrPat},${U.sErrTag},${U.sWeakK},${U.sUdata},${U.sS};`,
+    `local ${U.kDispMask},${U.kArgKey},${U.kStrKey},${U.kVKey},${U.kVKey2},${U.kStrInvSbox},${U.kPmix},${U.kMain},${U.kProtoCache},${U.kThreadGuard},${U.cProbes};`,
     `local ${U.fnCore},${U.fnVm};`,
-    `local ${B.bMap},${B.bSlices},${B.bMHash},${B.bM1},${B.bM2},${B.bM3},${B.bBytes},${B.bRawLen},${B.bSbox},${B.bInvSbox},${B.bOuter},${B.bHash},${B.bSchar},${B.bStrSeed};`,
+    `local ${B.bMap},${B.bSlices},${B.bMHash},${B.bM1},${B.bM2},${B.bM3},${B.bBytes},${B.bRawLen},${B.bSbox},${B.bInvSbox},${B.bOuter},${B.bHash},${B.bStrSeed};`,
     `local ${B.bDecoyAcc}=${buildLayout.arxFallback};`,
     `local ${B.cSt},${B.c1},${B.c2},${B.c3},${B.c4},${B.c5},${B.c6},${B.cI},${B.cJ},${B.p1},${B.p2},${B.p3}=${ST_BUILD_B85};`,
     `while ${B.cSt}~=${ST_DONE} do ${cffDispatchTree}end;`,
