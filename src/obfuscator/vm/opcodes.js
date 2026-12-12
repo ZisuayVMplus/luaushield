@@ -191,11 +191,11 @@ const POLY_OPS_MAX = [
 export const VM_DENSITY_PROFILES = Object.freeze({
   normal: Object.freeze({
     id: 'normal',
-    vmBanks: 3,
+    vmBanks: 2,
     polyOps: POLY_OPS_NORMAL,
     polyVariants: 2,
     hotLoopPolyLimit: 1,
-    decoyOpCount: 18,
+    decoyOpCount: 16,
     preFakeProtos: [2, 3],
     postFakeProtos: [1, 2],
     fakeProtoMaxDepth: 1,
@@ -216,7 +216,7 @@ export const VM_DENSITY_PROFILES = Object.freeze({
     enableBlockEncrypt: true,
     minBlockEncryptLen: 2,
     enableInstUnpack: true,
-    instUnpackChance: 50,
+    instUnpackChance: 55,
     enableVkNum: true,
     enableStringSlice: true,
     maxSlicedStrings: 80,
@@ -226,11 +226,11 @@ export const VM_DENSITY_PROFILES = Object.freeze({
   }),
   heavy: Object.freeze({
     id: 'heavy',
-    vmBanks: 4,
+    vmBanks: 3,
     polyOps: POLY_OPS_HEAVY,
     polyVariants: 2,
     hotLoopPolyLimit: 1,
-    decoyOpCount: 28,
+    decoyOpCount: 24,
     preFakeProtos: [3, 5],
     postFakeProtos: [2, 4],
     fakeProtoMaxDepth: 1,
@@ -251,42 +251,42 @@ export const VM_DENSITY_PROFILES = Object.freeze({
     enableBlockEncrypt: true,
     minBlockEncryptLen: 2,
     enableInstUnpack: true,
-    instUnpackChance: 65,
+    instUnpackChance: 68,
     enableVkNum: true,
     enableStringSlice: true,
-    maxSlicedStrings: 160,
+    maxSlicedStrings: 180,
     keyStepCount: 3,
     enableSuperinst: true,
     fastHotLoops: true,
   }),
   max: Object.freeze({
     id: 'max',
-    vmBanks: 5,
+    vmBanks: 3,
     polyOps: POLY_OPS_MAX,
     polyVariants: 3,
     hotLoopPolyLimit: 1,
-    decoyOpCount: 36,
+    decoyOpCount: 32,
     preFakeProtos: [5, 8],
     postFakeProtos: [4, 6],
     fakeProtoMaxDepth: 2,
-    fakeProtoInstRange: [30, 54],
+    fakeProtoInstRange: [28, 52],
     fakeProtoConstRange: [16, 28],
     childFakeProtoChance: 45,
     maxOpaqueBlocks: 14,
     childOpaqueChance: 60,
-    opaqueJunkRange: [18, 30],
-    rootDeadTailRange: [56, 84],
-    childDeadTailRange: [18, 32],
-    rootMinConsts: 64,
-    rootExtraConsts: [18, 30],
+    opaqueJunkRange: [16, 28],
+    rootDeadTailRange: [52, 80],
+    childDeadTailRange: [18, 30],
+    rootMinConsts: 60,
+    rootExtraConsts: [18, 28],
     childExtraConsts: [10, 18],
-    decoyCffStates: 14,
-    jtDecoyCount: 40,
+    decoyCffStates: 12,
+    jtDecoyCount: 36,
     shuffleBlocks: true,
     enableBlockEncrypt: true,
     minBlockEncryptLen: 2,
     enableInstUnpack: true,
-    instUnpackChance: 78,
+    instUnpackChance: 80,
     enableVkNum: true,
     enableStringSlice: true,
     maxSlicedStrings: 400,
@@ -378,10 +378,6 @@ export function stepVk(vk, salt, vkStepMul, vkStepAdd, vkStepShift) {
   return ((next ^ (next >>> vkStepShift)) & 0x1fffffff) >>> 0;
 }
 
-/**
- * Per-block dynamic fetch deltas derived from vk2 (matches Luau runtime bit-for-bit).
- * Returns [dOp, d0, d1, d2].
- */
 export function computeFetchDeltas(vk2, fc) {
   const v = vk2 >>> 0;
   return [
@@ -415,7 +411,8 @@ function buildVmBank(bankIndex, stateId, profile, polySet) {
     opAliases[name].push(baseIdx);
 
     if (polySet.has(name)) {
-      for (let v = 1; v < profile.polyVariants; v++) {
+      const variants = name === 'UNPACK_INST' ? 2 : profile.polyVariants;
+      for (let v = 1; v < variants; v++) {
         const idx = allSlots.length;
         allSlots.push({
           slotIndex: idx,
@@ -463,7 +460,6 @@ function buildVmBank(bankIndex, stateId, profile, polySet) {
   const opMul = 2 * crypto.randomInt(67, 240) + 1;
   const opOff = crypto.randomInt(1200, 9800);
 
-  // Per-bank fetch masking signs (+1 / -1) and delta-lane mapping (permutation of [1, 2, 3])
   const fetchSign = [
     crypto.randomInt(0, 2) === 0 ? 1 : -1,
     crypto.randomInt(0, 2) === 0 ? 1 : -1,
@@ -471,6 +467,28 @@ function buildVmBank(bankIndex, stateId, profile, polySet) {
     crypto.randomInt(0, 2) === 0 ? 1 : -1,
   ];
   const fetchDeltaPerm = shuffleArray([1, 2, 3]);
+
+  // Independent per-bank stream cipher, bit-shifts, signs, unpack masks & MBA mode
+  const blkCipher = createStreamCipherConfig();
+  const blkShifts = [
+    crypto.randomInt(0, 4),
+    crypto.randomInt(6, 10),
+    crypto.randomInt(12, 16),
+    crypto.randomInt(18, 22),
+  ];
+  const blkSigns = [
+    crypto.randomInt(0, 2) === 0 ? 1 : -1,
+    crypto.randomInt(0, 2) === 0 ? 1 : -1,
+    crypto.randomInt(0, 2) === 0 ? 1 : -1,
+    crypto.randomInt(0, 2) === 0 ? 1 : -1,
+  ];
+
+  const unpackMaskA = crypto.randomInt(0x100000, 0x0fffffff);
+  const unpackMaskB = crypto.randomInt(0x1000, 0xfffff);
+  const unpackMaskC = crypto.randomInt(0x1000, 0xfffff);
+  const unpackBias = crypto.randomInt(131, 509);
+  const unpackShiftB = crypto.randomInt(2, 7);
+  const unpackShiftC = crypto.randomInt(7, 10);
 
   return {
     bankIndex,
@@ -480,6 +498,16 @@ function buildVmBank(bankIndex, stateId, profile, polySet) {
     opOff,
     fetchSign,
     fetchDeltaPerm,
+    mbaMode: bankIndex % 3,
+    blkCipher,
+    blkShifts,
+    blkSigns,
+    unpackMaskA,
+    unpackMaskB,
+    unpackMaskC,
+    unpackBias,
+    unpackShiftB,
+    unpackShiftC,
     allSlots,
     opAliases,
     decoySlots,
@@ -515,7 +543,6 @@ export function createBuildLayout(rawDensity = 'max') {
     bank.colPerm = [opCol, rest[0], rest[1], rest[2]];
   });
 
-  // Per-build 4-lane ARX-SBox outer cipher configuration (replaces standard RC4)
   const outerCipher = {
     seeds: [
       crypto.randomInt(0x100000, 0x7fffffff),
@@ -530,7 +557,6 @@ export function createBuildLayout(rawDensity = 'max') {
     shiftK: crypto.randomInt(8, 22),
   };
 
-  // Per-build fetch delta bit-shifts
   const fetchCfg = {
     shOp: crypto.randomInt(5, 14),
     sh0: crypto.randomInt(0, 7),
@@ -579,14 +605,13 @@ export function createBuildLayout(rawDensity = 'max') {
     'blob',
     'blobSalt',
   ];
-  const protoSlotCap = crypto.randomInt(23, 31);
+  const protoSlotCap = crypto.randomInt(21, 29);
   const slotIndices = shuffleArray(Array.from({ length: protoSlotCap }, (_, i) => i + 1));
   const protoSlots = {};
   slotNames.forEach((n, i) => {
     protoSlots[n] = slotIndices[i];
   });
 
-  const blkCipher = createStreamCipherConfig();
   const strCipher = createStreamCipherConfig();
   const blobCipher = createStreamCipherConfig();
 
@@ -620,7 +645,6 @@ export function createBuildLayout(rawDensity = 'max') {
   const hookA = crypto.randomInt(1000, 65000);
   const hookB = crypto.randomInt(1000, 65000);
   const hookToken = crypto.randomInt(0x100000, 0x7fffffff);
-  const hookBadDelta = crypto.randomInt(0x1000, 0x7fffffff);
 
   return {
     density,
@@ -641,7 +665,6 @@ export function createBuildLayout(rawDensity = 'max') {
     sectionOrder,
     protoSlots,
     protoSlotCap,
-    blkCipher,
     strCipher,
     blobCipher,
     sboxSeed,
@@ -673,7 +696,6 @@ export function createBuildLayout(rawDensity = 'max') {
     hookB,
     hookExp: hookA ^ hookB,
     hookToken,
-    hookBadDelta,
     xorKey: crypto.randomInt(17, 251),
     iv: crypto.randomInt(11, 245),
     stepMul: 2 * crypto.randomInt(3, 120) + 1,
