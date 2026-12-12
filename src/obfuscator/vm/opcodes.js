@@ -1,14 +1,22 @@
 import crypto from 'node:crypto';
 
+// 85-char pure-ASCII Luau-safe alphabet (zero quotes, backslashes, or brackets)
+export const B85_BASE_ALPHABET =
+  '0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ.-:+=^!/*?&<>(){}@%$#_~';
+
 export const BUILTIN_GLOBAL_OPS = Object.freeze({
   game: 'LOAD_GAME',
   workspace: 'LOAD_WS',
   Instance: 'LOAD_INST',
   Vector3: 'LOAD_V3',
   CFrame: 'LOAD_CF',
+  Color3: 'LOAD_C3',
+  UDim2: 'LOAD_U2',
+  TweenInfo: 'LOAD_TI',
   Enum: 'LOAD_ENUM',
   task: 'LOAD_TASK',
   math: 'LOAD_MATH',
+  string: 'LOAD_STR',
   bit32: 'LOAD_BIT32',
   table: 'LOAD_TBL',
 });
@@ -26,6 +34,15 @@ export const SUPER_OP_NAMES = Object.freeze([
   'FUSE_GETF_CALL1',
   'FUSE_LOADK_SETF',
   'FUSE_GETF_GETT',
+  // High-frequency Roblox/Luau fused superinstructions
+  'FUSE_SELF_CALL1',
+  'FUSE_LOADK_CALL2',
+  'FUSE_MOVE_CALL2',
+  'FUSE_SETF2',
+  'FUSE_GETT_GETF',
+  'FUSE_LOADK_CALL1',
+  'FUSE_MOVE_CALL1',
+  'FUSE_GAME_SELF',
 ]);
 
 export const OP_NAMES = [
@@ -92,6 +109,7 @@ export const OP_NAMES = [
   'CALL0',
   'CALL1',
   'CALL2',
+  'CALL3',
   'CALLUV1',
   'CALLUV1B',
   'CALLG1',
@@ -108,9 +126,13 @@ export const OP_NAMES = [
   'LOAD_INST',
   'LOAD_V3',
   'LOAD_CF',
+  'LOAD_C3',
+  'LOAD_U2',
+  'LOAD_TI',
   'LOAD_ENUM',
   'LOAD_TASK',
   'LOAD_MATH',
+  'LOAD_STR',
   'LOAD_BIT32',
   'LOAD_TBL',
   // Super-Flow state machine, dual-key stepping & self-modifying bytecode
@@ -120,7 +142,7 @@ export const OP_NAMES = [
   'UNPACK_INST',
   'FLOW_GO',
   'VK_OPAQUE',
-  // Fused superinstructions (12 pairs executed in 1 dispatch)
+  // Fused superinstructions (20 pairs executed in 1 dispatch)
   'FUSE_LOADK2',
   'FUSE_MOVE2',
   'FUSE_GETF2',
@@ -133,17 +155,28 @@ export const OP_NAMES = [
   'FUSE_GETF_CALL1',
   'FUSE_LOADK_SETF',
   'FUSE_GETF_GETT',
+  'FUSE_SELF_CALL1',
+  'FUSE_LOADK_CALL2',
+  'FUSE_MOVE_CALL2',
+  'FUSE_SETF2',
+  'FUSE_GETT_GETF',
+  'FUSE_LOADK_CALL1',
+  'FUSE_MOVE_CALL1',
+  'FUSE_GAME_SELF',
 ];
 
 const POLY_OPS_NORMAL = [
-  'LOADK', 'LOADN_VK', 'MOVE', 'CALL', 'GETGFIELD', 'SETFIELDK', 'UNPACK_INST', 'FLOW_GO',
+  'LOADK', 'LOADN_VK', 'MOVE', 'GETFIELD', 'SETFIELD',
+  'CALL', 'CALL1', 'CALL2', 'GETGFIELD', 'SETFIELDK',
+  'UNPACK_INST', 'FLOW_GO',
 ];
 
 const POLY_OPS_HEAVY = [
   'LOADK', 'LOADN_VK', 'MOVE', 'GETGLOBAL', 'GETFIELD', 'SETFIELD',
-  'SELF', 'GETGFIELD', 'GETGSELF', 'SETFIELDK', 'CALLG1',
-  'ADD', 'SUB', 'MUL', 'ADDK', 'MULK',
-  'JMPF', 'JMPT', 'CALL', 'RETURN',
+  'GETTABLE', 'SETTABLE', 'SELF', 'GETGFIELD', 'GETGSELF', 'SETFIELDK',
+  'CALL', 'CALL1', 'CALL2', 'CALL3', 'CALLG1',
+  'ADD', 'SUB', 'MUL', 'ADDK', 'SUBK', 'MULK',
+  'JMPF', 'JMPT', 'EQKJMPF', 'NEQKJMPF', 'RETURN',
   'DECRYPT_BLK', 'UNPACK_INST', 'FLOW_GO', 'VK_OPAQUE',
 ];
 
@@ -153,7 +186,7 @@ const POLY_OPS_MAX = [
   'SELF', 'GETGFIELD', 'GETGSELF', 'SETFIELDK', 'CALLG1',
   'ADD', 'SUB', 'MUL', 'DIV', 'MOD', 'ADDK', 'SUBK', 'MULK',
   'CONCAT', 'EQ', 'NEQ', 'LT', 'LE', 'JMPF', 'JMPT',
-  'EQKJMPF', 'NEQKJMPF', 'CALL', 'CALL1', 'CALLUV1', 'RETURN',
+  'EQKJMPF', 'NEQKJMPF', 'CALL', 'CALL1', 'CALL2', 'CALL3', 'CALLUV1', 'RETURN',
   'DECRYPT_BLK', 'UNPACK_INST', 'FLOW_GO', 'VK_OPAQUE',
 ];
 
@@ -164,32 +197,33 @@ export const VM_DENSITY_PROFILES = Object.freeze({
     polyOps: POLY_OPS_NORMAL,
     polyVariants: 2,
     hotLoopPolyLimit: 1,
-    decoyOpCount: 10,
+    decoyOpCount: 12,
     preFakeProtos: [1, 2],
-    postFakeProtos: [1, 1],
+    postFakeProtos: [1, 2],
     fakeProtoMaxDepth: 0,
-    fakeProtoInstRange: [10, 18],
-    fakeProtoConstRange: [5, 10],
-    childFakeProtoChance: 0,
-    maxOpaqueBlocks: 3,
-    opaqueJunkRange: [6, 10],
-    rootDeadTailRange: [12, 18],
-    childDeadTailRange: [4, 8],
-    rootMinConsts: 16,
-    rootExtraConsts: [3, 6],
-    childExtraConsts: [2, 4],
-    decoyCffStates: 4,
-    jtDecoyCount: 8,
+    fakeProtoInstRange: [12, 20],
+    fakeProtoConstRange: [6, 12],
+    childFakeProtoChance: 10,
+    maxOpaqueBlocks: 4,
+    opaqueJunkRange: [8, 12],
+    rootDeadTailRange: [14, 22],
+    childDeadTailRange: [6, 10],
+    rootMinConsts: 18,
+    rootExtraConsts: [4, 8],
+    childExtraConsts: [2, 5],
+    decoyCffStates: 5,
+    jtDecoyCount: 10,
     shuffleBlocks: true,
     enableBlockEncrypt: true,
     minBlockEncryptLen: 2,
     enableInstUnpack: true,
-    instUnpackChance: 30,
+    instUnpackChance: 40,
     enableVkNum: true,
     enableStringSlice: true,
-    maxSlicedStrings: 35,
+    maxSlicedStrings: 45,
     keyStepCount: 2,
     enableSuperinst: true,
+    fastHotLoops: true,
   }),
   heavy: Object.freeze({
     id: 'heavy',
@@ -197,65 +231,67 @@ export const VM_DENSITY_PROFILES = Object.freeze({
     polyOps: POLY_OPS_HEAVY,
     polyVariants: 2,
     hotLoopPolyLimit: 1,
-    decoyOpCount: 18,
-    preFakeProtos: [2, 3],
-    postFakeProtos: [1, 2],
+    decoyOpCount: 22,
+    preFakeProtos: [2, 4],
+    postFakeProtos: [2, 3],
     fakeProtoMaxDepth: 1,
-    fakeProtoInstRange: [16, 30],
-    fakeProtoConstRange: [8, 16],
-    childFakeProtoChance: 20,
-    maxOpaqueBlocks: 6,
-    opaqueJunkRange: [10, 18],
-    rootDeadTailRange: [26, 40],
-    childDeadTailRange: [8, 16],
-    rootMinConsts: 26,
-    rootExtraConsts: [6, 12],
-    childExtraConsts: [4, 8],
-    decoyCffStates: 6,
-    jtDecoyCount: 16,
+    fakeProtoInstRange: [18, 34],
+    fakeProtoConstRange: [10, 18],
+    childFakeProtoChance: 25,
+    maxOpaqueBlocks: 8,
+    opaqueJunkRange: [12, 20],
+    rootDeadTailRange: [30, 46],
+    childDeadTailRange: [10, 18],
+    rootMinConsts: 30,
+    rootExtraConsts: [8, 14],
+    childExtraConsts: [4, 9],
+    decoyCffStates: 7,
+    jtDecoyCount: 20,
     shuffleBlocks: true,
     enableBlockEncrypt: true,
     minBlockEncryptLen: 2,
     enableInstUnpack: true,
-    instUnpackChance: 45,
+    instUnpackChance: 55,
     enableVkNum: true,
     enableStringSlice: true,
-    maxSlicedStrings: 65,
-    keyStepCount: 2,
+    maxSlicedStrings: 80,
+    keyStepCount: 3,
     enableSuperinst: true,
+    fastHotLoops: true,
   }),
   max: Object.freeze({
     id: 'max',
     vmBanks: 4,
     polyOps: POLY_OPS_MAX,
     polyVariants: 2,
-    hotLoopPolyLimit: 2,
-    decoyOpCount: 28,
-    preFakeProtos: [4, 6],
-    postFakeProtos: [3, 4],
+    hotLoopPolyLimit: 1,
+    decoyOpCount: 34,
+    preFakeProtos: [4, 7],
+    postFakeProtos: [3, 5],
     fakeProtoMaxDepth: 2,
-    fakeProtoInstRange: [26, 46],
-    fakeProtoConstRange: [14, 24],
-    childFakeProtoChance: 35,
-    maxOpaqueBlocks: 10,
-    opaqueJunkRange: [16, 28],
-    rootDeadTailRange: [48, 72],
-    childDeadTailRange: [18, 30],
-    rootMinConsts: 50,
-    rootExtraConsts: [14, 24],
-    childExtraConsts: [10, 16],
-    decoyCffStates: 8,
-    jtDecoyCount: 28,
+    fakeProtoInstRange: [28, 50],
+    fakeProtoConstRange: [16, 28],
+    childFakeProtoChance: 40,
+    maxOpaqueBlocks: 12,
+    opaqueJunkRange: [18, 30],
+    rootDeadTailRange: [54, 80],
+    childDeadTailRange: [20, 34],
+    rootMinConsts: 56,
+    rootExtraConsts: [16, 28],
+    childExtraConsts: [10, 18],
+    decoyCffStates: 10,
+    jtDecoyCount: 34,
     shuffleBlocks: true,
     enableBlockEncrypt: true,
     minBlockEncryptLen: 2,
     enableInstUnpack: true,
-    instUnpackChance: 60,
+    instUnpackChance: 72,
     enableVkNum: true,
     enableStringSlice: true,
-    maxSlicedStrings: 110,
+    maxSlicedStrings: 130,
     keyStepCount: 3,
     enableSuperinst: true,
+    fastHotLoops: true,
   }),
 });
 
@@ -298,7 +334,7 @@ function deriveRc4Key(seed, mul, inc) {
 function createStreamCipherConfig() {
   return {
     mode: crypto.randomInt(0, 3),
-    mul: 2 * crypto.randomInt(32768, 524280) + 1, // < 2^20 -> 2^29 * 2^20 = 2^49 << 2^53
+    mul: 2 * crypto.randomInt(32768, 524280) + 1,
     add: 2 * crypto.randomInt(0x10000, 0x0ffffff0) + 1,
     sh1: crypto.randomInt(5, 12),
     sh2: crypto.randomInt(12, 19),
@@ -309,7 +345,7 @@ function createStreamCipherConfig() {
 }
 
 /**
- * Polymorphic 29-bit stream mixer (replaces fixed 13/13/14 xorshift signature).
+ * Polymorphic 29-bit stream mixer.
  */
 export function stepStreamCipher(k, cfg) {
   let x = k & 0x1fffffff;
@@ -441,6 +477,9 @@ export function createBuildLayout(rawDensity = 'heavy') {
   const profile = VM_DENSITY_PROFILES[density];
   const polySet = new Set(profile.polyOps);
 
+  // Per-build shuffled Base85 alphabet (85 safe ASCII chars)
+  const b85Alpha = shuffleArray(B85_BASE_ALPHABET.split('')).join('');
+
   // Bank state IDs strictly < 1024 (10-bit field inside encrypted JT entries)
   const bankStateIds = [];
   while (bankStateIds.length < profile.vmBanks) {
@@ -505,7 +544,7 @@ export function createBuildLayout(rawDensity = 'heavy') {
     protoSlots[n] = slotIndices[i];
   });
 
-  // 3 independent polymorphic per-build stream cipher configs (eliminates fixed 13/13/14 signature)
+  // 3 independent polymorphic per-build stream cipher configs
   const blkCipher = createStreamCipherConfig();
   const strCipher = createStreamCipherConfig();
   const blobCipher = createStreamCipherConfig();
@@ -548,6 +587,7 @@ export function createBuildLayout(rawDensity = 'heavy') {
   return {
     density,
     profile,
+    b85Alpha,
     vmBanks,
     allSlots: vmBanks[0].allSlots,
     opAliases: vmBanks[0].opAliases,
@@ -602,11 +642,12 @@ export function createBuildLayout(rawDensity = 'heavy') {
     storedDispMask: 0,
     argKey: crypto.randomInt(17, 243),
     storedArgKey: 0,
+    // Compact [-2000, 2000] column offsets fit cleanly in 2-byte zigzag varints
     colOff: [
-      crypto.randomInt(-3000, 3000),
-      crypto.randomInt(-3000, 3000),
-      crypto.randomInt(-3000, 3000),
-      crypto.randomInt(-3000, 3000),
+      crypto.randomInt(-2000, 2000),
+      crypto.randomInt(-2000, 2000),
+      crypto.randomInt(-2000, 2000),
+      crypto.randomInt(-2000, 2000),
     ],
     colSign: [1, -1, 1, -1],
     argStep: crypto.randomInt(5, 113),
@@ -628,10 +669,10 @@ export function finalizeOpcodeLayout(buildLayout, mainProto) {
     const shuffled = shuffleArray(bank.allSlots);
 
     const hotCandidates = shuffled
-      .filter((s) => s.kind === 'real' && s.weight >= 16)
+      .filter((s) => s.kind === 'real' && s.weight >= 4)
       .sort((a, b) => b.weight - a.weight);
 
-    const hotCount = Math.min(hotCandidates.length, 18);
+    const hotCount = Math.min(hotCandidates.length, 20);
     const hotSet = new Set(hotCandidates.slice(0, hotCount));
 
     const hotTier = shuffleArray(Array.from(hotSet));
