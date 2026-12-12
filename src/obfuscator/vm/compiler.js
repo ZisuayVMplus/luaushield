@@ -121,6 +121,14 @@ const FUSION_PAIRS = new Map([
   ['GETFIELD|CALL1', 'FUSE_GETF_CALL1'],
   ['LOADK|SETFIELD', 'FUSE_LOADK_SETF'],
   ['GETFIELD|GETTABLE', 'FUSE_GETF_GETT'],
+  ['SELF|CALL1', 'FUSE_SELF_CALL1'],
+  ['LOADK|CALL2', 'FUSE_LOADK_CALL2'],
+  ['MOVE|CALL2', 'FUSE_MOVE_CALL2'],
+  ['SETFIELD|SETFIELD', 'FUSE_SETF2'],
+  ['GETTABLE|GETFIELD', 'FUSE_GETT_GETF'],
+  ['LOADK|CALL1', 'FUSE_LOADK_CALL1'],
+  ['MOVE|CALL1', 'FUSE_MOVE_CALL1'],
+  ['LOAD_GAME|SELF', 'FUSE_GAME_SELF'],
 ]);
 
 const NO_UNPACK_OPS = new Set([
@@ -142,7 +150,12 @@ const DECOY_STRINGS = [
   'RenderStepped', 'Connect', 'Disconnect', 'Clone', 'Destroy',
   'SetAttribute', 'GetAttribute', 'script', '__index', '__newindex',
   '__call', 'metatable', 'checksum', 'payload', 'CollectionService',
-  'MarketplaceService', 'TeleportService', 'Debris',
+  'MarketplaceService', 'TeleportService', 'Debris', 'Color3', 'UDim2',
+];
+
+const DECOY_BUILTIN_OPS = [
+  'LOAD_GAME', 'LOAD_WS', 'LOAD_INST', 'LOAD_V3', 'LOAD_CF',
+  'LOAD_C3', 'LOAD_U2', 'LOAD_TI', 'LOAD_TASK', 'LOAD_MATH', 'LOAD_STR',
 ];
 
 function isSafeDirectAssignExpr(expr) {
@@ -454,14 +467,6 @@ function fuseBlockSuperinstructions(insts) {
   return out;
 }
 
-/**
- * Super-Flow Block Transformer:
- * 1. Splits linear IR into basic blocks & fuses 12 superinstruction pairs.
- * 2. Assigns each block a VM bank + unique per-block dynamic key (blockSalt -> blockVk2).
- * 3. Encodes per-block LOADN_VK / FUSE_LOADN2 / VK_OPAQUE using (vk1 ^ blockVk2).
- * 4. Converts all inter-block control flow into encrypted FLOW_GO + shuffled Jump Table (JT).
- * 5. Wraps blocks with DECRYPT_BLK (vk1 ^ blockVk2) & tags eligible instructions for UNPACK_INST.
- */
 function transformBlocks(
   rawCode,
   buildLayout,
@@ -589,7 +594,6 @@ function transformBlocks(
     }
   }
 
-  // Encode per-block vk-dependent instructions (LOADN_VK, FUSE_LOADN2, VK_OPAQUE)
   for (const blk of blocks) {
     const combinedVk = (postPrologueVk ^ blk.blockVk2) >>> 0;
     for (const inst of blk.insts) {
@@ -604,7 +608,6 @@ function transformBlocks(
     }
   }
 
-  // Shuffle block physical layout when within safe bounds
   const order = blocks.map((_, idx) => idx);
   if (profile.shuffleBlocks && blockCount >= 4 && blockCount <= 450) {
     for (let i = order.length - 1; i > 0; i--) {
@@ -613,7 +616,17 @@ function transformBlocks(
     }
   }
 
-  // Rewrite all JMPs & fallthroughs into Super-Flow FLOW_GO transitions, then wrap blocks with DECRYPT_BLK
+  const canFastHotJump = (srcBlk, tIdx) => {
+    if (!profile.fastHotLoops || tIdx < 0) return false;
+    const tBlk = blocks[tIdx];
+    return (
+      srcBlk.maxLoopDepth > 0 &&
+      tBlk.maxLoopDepth > 0 &&
+      srcBlk.vmIdx === tBlk.vmIdx &&
+      srcBlk.blockVk2 === tBlk.blockVk2
+    );
+  };
+
   for (let pos = 0; pos < order.length; pos++) {
     const bIdx = order[pos];
     const blk = blocks[bIdx];
@@ -624,30 +637,54 @@ function transformBlocks(
           const tIdx = origStartPcToBlockIdx.has(inst.b)
             ? origStartPcToBlockIdx.get(inst.b)
             : -1;
-          inst.opName = 'FLOW_GO';
-          inst.a = 0;
-          inst.b = 0;
-          inst.c = 0;
-          inst.flowTargetBlock = tIdx;
-          inst.blockVk2 = blk.blockVk2;
+          if (canFastHotJump(blk, tIdx)) {
+            inst.fastHotTargetBlock = tIdx;
+            inst.blockVk2 = blk.blockVk2;
+          } else {
+            inst.opName = 'FLOW_GO';
+            inst.a = 0;
+            inst.b = 0;
+            inst.c = 0;
+            inst.flowTargetBlock = tIdx;
+            inst.blockVk2 = blk.blockVk2;
+          }
         }
       }
     }
 
     if (blk.fallsThrough) {
-      blk.insts.push({
-        opName: 'FLOW_GO',
-        a: 0,
-        b: 0,
-        c: 0,
-        flowTargetBlock: blk.nextBlock,
-        blockVk2: blk.blockVk2,
-        loopDepth: blk.maxLoopDepth,
-        isDead: blk.isDead,
-        isDecoy: false,
-        isFusedTail: false,
-      });
-      stats.instructions++;
+      if (canFastHotJump(blk, blk.nextBlock)) {
+        const isPhysicallyNext = pos + 1 < order.length && order[pos + 1] === blk.nextBlock;
+        if (!isPhysicallyNext) {
+          blk.insts.push({
+            opName: 'JMP',
+            a: 0,
+            b: 0,
+            c: 0,
+            fastHotTargetBlock: blk.nextBlock,
+            blockVk2: blk.blockVk2,
+            loopDepth: blk.maxLoopDepth,
+            isDead: blk.isDead,
+            isDecoy: false,
+            isFusedTail: false,
+          });
+          stats.instructions++;
+        }
+      } else {
+        blk.insts.push({
+          opName: 'FLOW_GO',
+          a: 0,
+          b: 0,
+          c: 0,
+          flowTargetBlock: blk.nextBlock,
+          blockVk2: blk.blockVk2,
+          loopDepth: blk.maxLoopDepth,
+          isDead: blk.isDead,
+          isDecoy: false,
+          isFusedTail: false,
+        });
+        stats.instructions++;
+      }
     }
 
     if (
@@ -675,7 +712,6 @@ function transformBlocks(
     }
   }
 
-  // Flatten blocks into final instruction array
   const entryVmIdx = blocks[0].vmIdx;
   const newCode = [];
   let entryJmp = null;
@@ -713,7 +749,6 @@ function transformBlocks(
     entryJmp.b = blockNewStartPc[0];
   }
 
-  // Route conditional jumps & loop jumps through per-bank FLOW_GO trampolines
   const baseLen = newCode.length;
   const trampolineMap = new Map();
   const allFlowInsts = [];
@@ -727,6 +762,11 @@ function transformBlocks(
       continue;
     }
 
+    if (inst.opName === 'JMP' && typeof inst.fastHotTargetBlock === 'number') {
+      inst.b = blockNewStartPc[inst.fastHotTargetBlock];
+      continue;
+    }
+
     if (JUMP_OPS.has(inst.opName)) {
       const tIdx = origStartPcToBlockIdx.has(inst.b)
         ? origStartPcToBlockIdx.get(inst.b)
@@ -734,12 +774,14 @@ function transformBlocks(
 
       if (tIdx >= 0) {
         const tBlk = blocks[tIdx];
-        // Fast path: hot loop FORLOOP/FORGLOOP back-edge inside same bank & same vk2
-        if (
-          (inst.opName === 'FORLOOP' || inst.opName === 'FORGLOOP') &&
+        const isFastSameLoop =
+          (inst.opName === 'FORLOOP' ||
+            inst.opName === 'FORGLOOP' ||
+            (profile.fastHotLoops && inst.loopDepth > 0 && tBlk.maxLoopDepth > 0)) &&
           inst.vmIdx === tBlk.vmIdx &&
-          inst.blockVk2 === tBlk.blockVk2
-        ) {
+          inst.blockVk2 === tBlk.blockVk2;
+
+        if (isFastSameLoop) {
           inst.b = blockNewStartPc[tIdx];
         } else {
           const tKey = `${inst.vmIdx}:${tIdx}`;
@@ -790,7 +832,6 @@ function transformBlocks(
     }
   }
 
-  // Build shuffled encrypted Jump Table (JT) containing real targets + decoy targets
   const finalEndPc = newCode.length + 1;
   const endSalt = crypto.randomInt(1000, 0x1fffffff);
   const endVk2 = stepVk(
@@ -833,7 +874,6 @@ function transformBlocks(
     inst.jtRawIdx = getOrAddJtEntry(inst.flowTargetBlock);
   }
 
-  // Inject decoy JT entries so JT size & indices cannot be correlated 1:1 with real blocks
   const decoyJtCount = profile.jtDecoyCount ?? 8;
   for (let d = 0; d < decoyJtCount; d++) {
     const randBank = vmBanks[crypto.randomInt(0, vmBanks.length)];
@@ -846,7 +886,6 @@ function transformBlocks(
     });
   }
 
-  // Shuffle JT physical indices
   const jtOrder = jtRawEntries.map((_, idx) => idx);
   for (let i = jtOrder.length - 1; i > 0; i--) {
     const j = crypto.randomInt(0, i + 1);
@@ -857,10 +896,9 @@ function transformBlocks(
   for (let newPos = 0; newPos < jtOrder.length; newPos++) {
     const oldPos = jtOrder[newPos];
     jt[newPos] = jtRawEntries[oldPos];
-    rawToFinalJtIdx[oldPos] = newPos + 1; // 1-based Lua index
+    rawToFinalJtIdx[oldPos] = newPos + 1;
   }
 
-  // Patch every FLOW_GO instruction with (targetSalt, maskedJtIdx, bias)
   for (const inst of allFlowInsts) {
     const entry = jtRawEntries[inst.jtRawIdx];
     const finalJtIdx = rawToFinalJtIdx[inst.jtRawIdx];
@@ -870,7 +908,6 @@ function transformBlocks(
     inst.c = bias;
   }
 
-  // Assign per-bank polymorphic opcode slots, weights, and UNPACK_INST eligibility tags
   for (let i = 0; i < newCode.length; i++) {
     const inst = newCode[i];
     const bank = vmBanks[inst.vmIdx];
@@ -977,7 +1014,7 @@ export function compileChunkToBytecode(chunk, buildLayout) {
       else if (roll === 8) pushInst('NEWTABLE', rA, 0, 0);
       else if (roll === 9) pushInst('CALLG1', rA, kIdx, rC);
       else if (roll === 10 && protos.length > 0) pushInst('CLOSURE', rA, 1, 0);
-      else if (roll === 11) pushInst(pickRandom(['LOAD_GAME', 'LOAD_WS', 'LOAD_TASK', 'LOAD_MATH']), rA, 0, 0);
+      else if (roll === 11) pushInst(pickRandom(DECOY_BUILTIN_OPS), rA, 0, 0);
       else if (roll === 12) {
         const bias = crypto.randomInt(100000000, 200000000);
         pushInst('LOADN_VK', rA, ((crypto.randomInt(1, 50000) + bias) ^ combinedVk) >>> 0, bias);
@@ -1161,7 +1198,6 @@ export function compileChunkToBytecode(chunk, buildLayout) {
       return addAsciiConst(pickRandom(DECOY_STRINGS));
     }
 
-    // Emit execution-path KEY_STEP prologue (executes strictly once at entry -> Block 0)
     let postPrologueVk = initProtoVk(buildLayout.vKey, protoKey, buildLayout.vkInitMul);
     const keyStepCount = Math.max(1, profile.keyStepCount ?? 2);
     for (let ks = 0; ks < keyStepCount; ks++) {
@@ -1212,13 +1248,12 @@ export function compileChunkToBytecode(chunk, buildLayout) {
         else if (pick === 8 && fakeProtoIds.length > 0) emit('CLOSURE', r3, pickRandom(fakeProtoIds), 0);
         else if (pick === 9) emit('RETURN', r1, 1, 0);
         else if (pick === 10) emit('GETGSELF', r2, addAsciiConst(pickRandom(DECOY_STRINGS)), addAsciiConst(pickRandom(DECOY_STRINGS)));
-        else if (pick === 11) emit(pickRandom(['LOAD_GAME', 'LOAD_WS', 'LOAD_INST', 'LOAD_TASK']), r1, 0, 0);
+        else if (pick === 11) emit(pickRandom(DECOY_BUILTIN_OPS), r1, 0, 0);
         else emitDecoyRaw(pickRandom(regs), pickRandom(regs), pickRandom(regs));
       }
       inDeadCode = prevDead;
     }
 
-    // Dual-key (vk1 ^ vk2) opaque predicate (patched per-block in transformBlocks)
     function emitOpaqueJunkBlock(fakeProtoIds) {
       const savedTop = regTop;
       const r1 = allocReg();
@@ -1659,17 +1694,24 @@ export function compileChunkToBytecode(chunk, buildLayout) {
         case 'CallExpression': {
           if ((retCount === 0 || retCount === 1) && expr.args.length === 0) {
             const fnReg = compileExprToReg(expr.callee);
+            if (retCount === 1) reserveMaxReg(destReg);
             emit('CALL0', destReg, fnReg, retCount);
             freeTo(baseTemp);
             break;
           }
 
-          if (retCount === 1 && expr.args.length === 1 && !isMultiResultExpr(expr.args[0])) {
+          if (
+            (retCount === 0 || retCount === 1) &&
+            expr.args.length === 1 &&
+            !isMultiResultExpr(expr.args[0])
+          ) {
+            const outReg = retCount === 0 ? allocReg() : destReg;
+            reserveMaxReg(outReg);
             if (expr.callee.type === 'Identifier') {
               const resolved = lookupVar(expr.callee.name);
               if (resolved.kind === 'upval') {
                 const argReg = compileExprToReg(expr.args[0]);
-                emit(resolved.boxed ? 'CALLUV1B' : 'CALLUV1', destReg, resolved.index, argReg);
+                emit(resolved.boxed ? 'CALLUV1B' : 'CALLUV1', outReg, resolved.index, argReg);
                 freeTo(baseTemp);
                 break;
               }
@@ -1678,14 +1720,14 @@ export function compileChunkToBytecode(chunk, buildLayout) {
                 !Object.prototype.hasOwnProperty.call(BUILTIN_GLOBAL_OPS, resolved.name)
               ) {
                 const argReg = compileExprToReg(expr.args[0]);
-                emit('CALLG1', destReg, addAsciiConst(resolved.name), argReg);
+                emit('CALLG1', outReg, addAsciiConst(resolved.name), argReg);
                 freeTo(baseTemp);
                 break;
               }
             }
             const fnReg = compileExprToReg(expr.callee);
             const argReg = compileExprToReg(expr.args[0]);
-            emit('CALL1', destReg, fnReg, argReg);
+            emit('CALL1', outReg, fnReg, argReg);
             freeTo(baseTemp);
             break;
           }
@@ -1705,7 +1747,32 @@ export function compileChunkToBytecode(chunk, buildLayout) {
             freeTo(arg2Reg + 1);
             compileExpr(expr.args[1], arg2Reg, 1);
             freeTo(arg2Reg + 1);
+            if (retCount === 1) reserveMaxReg(destReg);
             emit('CALL2', destReg, fnReg, retCount);
+            freeTo(callBase);
+            break;
+          }
+
+          if (
+            (retCount === 0 || retCount === 1) &&
+            expr.args.length === 3 &&
+            !isMultiResultExpr(expr.args[2])
+          ) {
+            const callBase = regTop;
+            const fnReg = allocReg();
+            const arg1Reg = allocReg();
+            const arg2Reg = allocReg();
+            const arg3Reg = allocReg();
+            compileExpr(expr.callee, fnReg, 1);
+            freeTo(arg3Reg + 1);
+            compileExpr(expr.args[0], arg1Reg, 1);
+            freeTo(arg3Reg + 1);
+            compileExpr(expr.args[1], arg2Reg, 1);
+            freeTo(arg3Reg + 1);
+            compileExpr(expr.args[2], arg3Reg, 1);
+            freeTo(arg3Reg + 1);
+            if (retCount === 1) reserveMaxReg(destReg);
+            emit('CALL3', destReg, fnReg, retCount);
             freeTo(callBase);
             break;
           }
@@ -1753,6 +1820,93 @@ export function compileChunkToBytecode(chunk, buildLayout) {
         }
 
         case 'MethodCallExpression': {
+          // Fast path 0-arg method call: obj:Method() -> SELF + CALL1 (zero table.unpack)
+          if ((retCount === 0 || retCount === 1) && expr.args.length === 0) {
+            const callBase = regTop;
+            const funcReg = allocReg();
+            const selfReg = allocReg();
+            const k = addAsciiConst(expr.method);
+            if (
+              expr.base.type === 'Identifier' &&
+              lookupVar(expr.base.name).kind === 'global' &&
+              !Object.prototype.hasOwnProperty.call(BUILTIN_GLOBAL_OPS, expr.base.name)
+            ) {
+              emit('GETGSELF', funcReg, addAsciiConst(expr.base.name), k);
+            } else {
+              const objReg = compileExprToReg(expr.base);
+              emit('SELF', funcReg, objReg, k);
+            }
+            freeTo(selfReg + 1);
+            const outReg = retCount === 0 ? funcReg : destReg;
+            reserveMaxReg(outReg);
+            emit('CALL1', outReg, funcReg, selfReg);
+            freeTo(callBase);
+            break;
+          }
+
+          // Fast path 1-arg method call: obj:Method(a) -> SELF + arg + CALL2 (zero table.unpack)
+          if (
+            (retCount === 0 || retCount === 1) &&
+            expr.args.length === 1 &&
+            !isMultiResultExpr(expr.args[0])
+          ) {
+            const callBase = regTop;
+            const funcReg = allocReg();
+            const selfReg = allocReg();
+            const arg1Reg = allocReg();
+            const k = addAsciiConst(expr.method);
+            if (
+              expr.base.type === 'Identifier' &&
+              lookupVar(expr.base.name).kind === 'global' &&
+              !Object.prototype.hasOwnProperty.call(BUILTIN_GLOBAL_OPS, expr.base.name)
+            ) {
+              emit('GETGSELF', funcReg, addAsciiConst(expr.base.name), k);
+            } else {
+              const objReg = compileExprToReg(expr.base);
+              emit('SELF', funcReg, objReg, k);
+            }
+            freeTo(arg1Reg + 1);
+            compileExpr(expr.args[0], arg1Reg, 1);
+            freeTo(arg1Reg + 1);
+            if (retCount === 1) reserveMaxReg(destReg);
+            emit('CALL2', destReg, funcReg, retCount);
+            freeTo(callBase);
+            break;
+          }
+
+          // Fast path 2-arg method call: obj:Method(a, b) -> SELF + args + CALL3 (zero table.unpack)
+          if (
+            (retCount === 0 || retCount === 1) &&
+            expr.args.length === 2 &&
+            !isMultiResultExpr(expr.args[1])
+          ) {
+            const callBase = regTop;
+            const funcReg = allocReg();
+            const selfReg = allocReg();
+            const arg1Reg = allocReg();
+            const arg2Reg = allocReg();
+            const k = addAsciiConst(expr.method);
+            if (
+              expr.base.type === 'Identifier' &&
+              lookupVar(expr.base.name).kind === 'global' &&
+              !Object.prototype.hasOwnProperty.call(BUILTIN_GLOBAL_OPS, expr.base.name)
+            ) {
+              emit('GETGSELF', funcReg, addAsciiConst(expr.base.name), k);
+            } else {
+              const objReg = compileExprToReg(expr.base);
+              emit('SELF', funcReg, objReg, k);
+            }
+            freeTo(arg2Reg + 1);
+            compileExpr(expr.args[0], arg1Reg, 1);
+            freeTo(arg2Reg + 1);
+            compileExpr(expr.args[1], arg2Reg, 1);
+            freeTo(arg2Reg + 1);
+            if (retCount === 1) reserveMaxReg(destReg);
+            emit('CALL3', destReg, funcReg, retCount);
+            freeTo(callBase);
+            break;
+          }
+
           const callBase = regTop;
           let funcReg;
           if (retCount === -1) {
