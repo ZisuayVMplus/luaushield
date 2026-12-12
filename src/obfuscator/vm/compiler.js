@@ -467,6 +467,12 @@ function fuseBlockSuperinstructions(insts) {
   return out;
 }
 
+/**
+ * Super-Flow Block Transformer (v4.0):
+ * - Differential edge-keyed FLOW_GO: a = targetSalt ^ srcVk2 (blocks cannot be decrypted out of execution order)
+ * - Per-block vk2 drives dynamic fetch masking in serializer & runtime
+ * - Fast hot-loop jumps within same bank & same vk2
+ */
 function transformBlocks(
   rawCode,
   buildLayout,
@@ -550,7 +556,7 @@ function transformBlocks(
     });
   }
 
-  // Assign VM bank & per-block dynamic key vk2 (contiguous hot loops share a loop-specific bank & vk2)
+  // Assign VM bank & per-block rolling key vk2 (contiguous hot loops share one bank & vk2)
   const initVk2 = initProtoVk(buildLayout.vKey2, protoKey, buildLayout.vk2InitMul);
   let activeLoopBank = -1;
   let activeLoopSalt = 0;
@@ -784,7 +790,8 @@ function transformBlocks(
         if (isFastSameLoop) {
           inst.b = blockNewStartPc[tIdx];
         } else {
-          const tKey = `${inst.vmIdx}:${tIdx}`;
+          // Key trampoline by (vmIdx, srcBlockVk2, targetBlock) for differential edge-keyed FLOW_GO
+          const tKey = `${inst.vmIdx}:${inst.blockVk2}:${tIdx}`;
           if (!trampolineMap.has(tKey)) {
             const tramp = {
               opName: 'FLOW_GO',
@@ -807,7 +814,7 @@ function transformBlocks(
           inst.b = trampolineMap.get(tKey);
         }
       } else {
-        const tKey = `${inst.vmIdx}:END`;
+        const tKey = `${inst.vmIdx}:${inst.blockVk2}:END`;
         if (!trampolineMap.has(tKey)) {
           const tramp = {
             opName: 'FLOW_GO',
@@ -874,7 +881,7 @@ function transformBlocks(
     inst.jtRawIdx = getOrAddJtEntry(inst.flowTargetBlock);
   }
 
-  const decoyJtCount = profile.jtDecoyCount ?? 8;
+  const decoyJtCount = profile.jtDecoyCount ?? 14;
   for (let d = 0; d < decoyJtCount; d++) {
     const randBank = vmBanks[crypto.randomInt(0, vmBanks.length)];
     jtRawEntries.push({
@@ -899,11 +906,12 @@ function transformBlocks(
     rawToFinalJtIdx[oldPos] = newPos + 1;
   }
 
+  // Differential edge-keyed FLOW_GO: a = targetSalt ^ srcBlockVk2
   for (const inst of allFlowInsts) {
     const entry = jtRawEntries[inst.jtRawIdx];
     const finalJtIdx = rawToFinalJtIdx[inst.jtRawIdx];
     const bias = crypto.randomInt(100, 4000);
-    inst.a = entry.targetSalt;
+    inst.a = (entry.targetSalt ^ (inst.blockVk2 & 0x1fffffff)) >>> 0;
     inst.b = ((finalJtIdx + bias) ^ (entry.targetVk2 & 0xfffff)) >>> 0;
     inst.c = bias;
   }
@@ -956,8 +964,9 @@ export function compileChunkToBytecode(chunk, buildLayout) {
     const postPrologueVk = initProtoVk(buildLayout.vKey, protoKey, buildLayout.vkInitMul);
     const fakeVk2 = initProtoVk(buildLayout.vKey2, protoKey, buildLayout.vk2InitMul);
     const combinedVk = (postPrologueVk ^ fakeVk2) >>> 0;
+    const regBase = crypto.randomInt(7, 96);
     const numParams = crypto.randomInt(1, 4);
-    const maxReg = numParams + crypto.randomInt(5, 11);
+    const maxReg = regBase + numParams + crypto.randomInt(5, 11);
     const consts = [];
     const code = [];
     const protos = [];
@@ -965,7 +974,7 @@ export function compileChunkToBytecode(chunk, buildLayout) {
     const constTarget = randRange(profile.fakeProtoConstRange);
     for (let i = 0; i < constTarget; i++) {
       if (i % 3 === 0) {
-        consts.push({ type: 'num', value: crypto.randomInt(1, 99999) });
+        consts.push({ type: 'num', value: crypto.randomInt(1, 99999) + (i % 2 === 0 ? 0.5 : 0) });
       } else {
         const s = pickRandom(DECOY_STRINGS);
         consts.push({ type: 'str', bytes: Array.from(Buffer.from(s, 'utf8')) });
@@ -996,9 +1005,9 @@ export function compileChunkToBytecode(chunk, buildLayout) {
 
     const instCount = randRange(profile.fakeProtoInstRange);
     for (let i = 0; i < instCount; i++) {
-      const rA = crypto.randomInt(1, maxReg - 1);
-      const rB = crypto.randomInt(1, maxReg - 1);
-      const rC = crypto.randomInt(1, maxReg - 1);
+      const rA = crypto.randomInt(regBase, maxReg);
+      const rB = crypto.randomInt(regBase, maxReg);
+      const rC = crypto.randomInt(regBase, maxReg);
       const kIdx = crypto.randomInt(1, consts.length + 1);
       const kIdx2 = crypto.randomInt(1, consts.length + 1);
       const roll = crypto.randomInt(0, 14);
@@ -1035,9 +1044,9 @@ export function compileChunkToBytecode(chunk, buildLayout) {
       }
     }
 
-    pushInst('RETURN', 1, crypto.randomInt(0, 2), 0);
+    pushInst('RETURN', regBase, crypto.randomInt(0, 2), 0);
 
-    const fakeJt = Array.from({ length: crypto.randomInt(3, 8) }, () => ({
+    const fakeJt = Array.from({ length: crypto.randomInt(3, 9) }, () => ({
       stateId: vmBanks[crypto.randomInt(0, vmBanks.length)].stateId,
       targetPc: crypto.randomInt(1, code.length + 1),
       targetSalt: crypto.randomInt(1000, 0x1fffffff),
@@ -1049,6 +1058,7 @@ export function compileChunkToBytecode(chunk, buildLayout) {
       numParams,
       isVararg: crypto.randomInt(0, 2) === 1,
       maxReg,
+      regBase,
       protoKey,
       postPrologueVk,
       entryVmIdx: vmIdx,
@@ -1064,6 +1074,8 @@ export function compileChunkToBytecode(chunk, buildLayout) {
     stats.functions++;
     const isRoot = parentCtx === null;
     const protoKey = crypto.randomInt(1, 255);
+    // Per-prototype randomized register base (defeats fixed R[1..N] static decompiler lifting)
+    const regBase = crypto.randomInt(7, 96);
     const code = [];
     const consts = [];
     const constCache = new Map();
@@ -1071,8 +1083,8 @@ export function compileChunkToBytecode(chunk, buildLayout) {
     const upvalues = [];
     const upvalueMap = new Map();
 
-    let regTop = 1;
-    let maxReg = 1;
+    let regTop = regBase;
+    let maxReg = regBase;
     let activeScope = null;
     let loopDepth = 0;
     let inDeadCode = false;
@@ -1193,13 +1205,13 @@ export function compileChunkToBytecode(chunk, buildLayout) {
 
     function addDecoyConst() {
       if (crypto.randomInt(0, 3) === 0) {
-        return addNumConst(crypto.randomInt(10, 999999));
+        return addNumConst(crypto.randomInt(10, 999999) + (crypto.randomInt(0, 2) === 0 ? 0.25 : 0));
       }
       return addAsciiConst(pickRandom(DECOY_STRINGS));
     }
 
     let postPrologueVk = initProtoVk(buildLayout.vKey, protoKey, buildLayout.vkInitMul);
-    const keyStepCount = Math.max(1, profile.keyStepCount ?? 2);
+    const keyStepCount = Math.max(1, profile.keyStepCount ?? 3);
     for (let ks = 0; ks < keyStepCount; ks++) {
       const salt = crypto.randomInt(1000, 0x1fffffff);
       emit('KEY_STEP', salt, 0, 0);
@@ -1275,9 +1287,9 @@ export function compileChunkToBytecode(chunk, buildLayout) {
       const startPc = currentPc();
       const prevDead = inDeadCode;
       inDeadCode = true;
-      reserveMaxReg(4);
-      emitJunkInstructions([1, 2, 3, 4], count, fakeProtoIds);
-      emit('RETURN', 1, 0, 0);
+      reserveMaxReg(regBase + 3);
+      emitJunkInstructions([regBase, regBase + 1, regBase + 2, regBase + 3], count, fakeProtoIds);
+      emit('RETURN', regBase, 0, 0);
       inDeadCode = prevDead;
       return startPc;
     }
@@ -1820,7 +1832,6 @@ export function compileChunkToBytecode(chunk, buildLayout) {
         }
 
         case 'MethodCallExpression': {
-          // Fast path 0-arg method call: obj:Method() -> SELF + CALL1 (zero table.unpack)
           if ((retCount === 0 || retCount === 1) && expr.args.length === 0) {
             const callBase = regTop;
             const funcReg = allocReg();
@@ -1844,7 +1855,6 @@ export function compileChunkToBytecode(chunk, buildLayout) {
             break;
           }
 
-          // Fast path 1-arg method call: obj:Method(a) -> SELF + arg + CALL2 (zero table.unpack)
           if (
             (retCount === 0 || retCount === 1) &&
             expr.args.length === 1 &&
@@ -1874,7 +1884,6 @@ export function compileChunkToBytecode(chunk, buildLayout) {
             break;
           }
 
-          // Fast path 2-arg method call: obj:Method(a, b) -> SELF + args + CALL3 (zero table.unpack)
           if (
             (retCount === 0 || retCount === 1) &&
             expr.args.length === 2 &&
@@ -2115,17 +2124,17 @@ export function compileChunkToBytecode(chunk, buildLayout) {
       }
     }
 
-    function compileBlock(stmts, injectRootOpaque = false) {
+    function compileBlock(stmts, injectOpaque = false, maxInjectionsOverride = null) {
       let injected = 0;
-      const maxInjections = profile.maxOpaqueBlocks;
-      if (injectRootOpaque && loopDepth === 0 && maxInjections > 0) {
+      const maxInjections = maxInjectionsOverride ?? profile.maxOpaqueBlocks;
+      if (injectOpaque && loopDepth === 0 && maxInjections > 0) {
         emitOpaqueJunkBlock(fakeProtoIds);
         injected++;
       }
       for (const stmt of stmts) {
         compileStmt(stmt);
         if (
-          injectRootOpaque &&
+          injectOpaque &&
           loopDepth === 0 &&
           injected < maxInjections &&
           stmt.type !== 'ReturnStatement'
@@ -2559,7 +2568,7 @@ export function compileChunkToBytecode(chunk, buildLayout) {
         case 'ReturnStatement': {
           const n = stmt.values.length;
           if (n === 0) {
-            emit('RETURN', 1, 0, 0);
+            emit('RETURN', regBase, 0, 0);
           } else if (n === 1 && !isMultiResultExpr(stmt.values[0])) {
             const retReg = compileExprToReg(stmt.values[0]);
             emit('RETURN', retReg, 1, 0);
@@ -2587,8 +2596,18 @@ export function compileChunkToBytecode(chunk, buildLayout) {
       }
     }
 
-    compileBlock(fnInfo.body, isRoot);
-    emit('RETURN', 1, 0, 0);
+    const injectChildOpaque =
+      !isRoot &&
+      fnInfo.body.length > 0 &&
+      (profile.childOpaqueChance ?? 0) > 0 &&
+      crypto.randomInt(0, 100) < profile.childOpaqueChance;
+
+    compileBlock(
+      fnInfo.body,
+      isRoot || injectChildOpaque,
+      isRoot ? profile.maxOpaqueBlocks : crypto.randomInt(1, 3),
+    );
+    emit('RETURN', regBase, 0, 0);
 
     let deadTailStartPc = null;
     if (isRoot) {
@@ -2650,6 +2669,7 @@ export function compileChunkToBytecode(chunk, buildLayout) {
       numParams,
       isVararg: Boolean(fnInfo.isVararg),
       maxReg,
+      regBase,
       protoKey,
       postPrologueVk,
       entryVmIdx,
