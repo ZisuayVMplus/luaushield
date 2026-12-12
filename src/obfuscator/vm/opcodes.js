@@ -1,6 +1,5 @@
 import crypto from 'node:crypto';
 
-// 85-char pure-ASCII Luau-safe codepoints (33..126 minus ", ', ,, ;, [, \, ], `, |)
 const B85_EXCLUDED = new Set([34, 39, 44, 59, 91, 92, 93, 96, 124]);
 export const B85_BASE_CODES = Object.freeze(
   Array.from({ length: 94 }, (_, i) => i + 33).filter((c) => !B85_EXCLUDED.has(c)),
@@ -192,65 +191,32 @@ const POLY_OPS_MAX = [
 export const VM_DENSITY_PROFILES = Object.freeze({
   normal: Object.freeze({
     id: 'normal',
-    vmBanks: 2,
+    vmBanks: 3,
     polyOps: POLY_OPS_NORMAL,
     polyVariants: 2,
     hotLoopPolyLimit: 1,
-    decoyOpCount: 14,
-    preFakeProtos: [1, 2],
+    decoyOpCount: 18,
+    preFakeProtos: [2, 3],
     postFakeProtos: [1, 2],
-    fakeProtoMaxDepth: 0,
-    fakeProtoInstRange: [12, 20],
-    fakeProtoConstRange: [6, 12],
-    childFakeProtoChance: 10,
-    maxOpaqueBlocks: 4,
-    opaqueJunkRange: [8, 12],
-    rootDeadTailRange: [14, 22],
-    childDeadTailRange: [6, 10],
-    rootMinConsts: 18,
-    rootExtraConsts: [4, 8],
-    childExtraConsts: [2, 5],
-    decoyCffStates: 6,
-    jtDecoyCount: 12,
-    shuffleBlocks: true,
-    enableBlockEncrypt: true,
-    minBlockEncryptLen: 2,
-    enableInstUnpack: true,
-    instUnpackChance: 40,
-    enableVkNum: true,
-    enableStringSlice: true,
-    maxSlicedStrings: 45,
-    keyStepCount: 2,
-    enableSuperinst: true,
-    fastHotLoops: true,
-  }),
-  heavy: Object.freeze({
-    id: 'heavy',
-    vmBanks: 3,
-    polyOps: POLY_OPS_HEAVY,
-    polyVariants: 2,
-    hotLoopPolyLimit: 1,
-    decoyOpCount: 24,
-    preFakeProtos: [2, 4],
-    postFakeProtos: [2, 3],
     fakeProtoMaxDepth: 1,
-    fakeProtoInstRange: [18, 34],
-    fakeProtoConstRange: [10, 18],
-    childFakeProtoChance: 25,
-    maxOpaqueBlocks: 8,
-    opaqueJunkRange: [12, 20],
-    rootDeadTailRange: [30, 46],
-    childDeadTailRange: [10, 18],
-    rootMinConsts: 30,
-    rootExtraConsts: [8, 14],
-    childExtraConsts: [4, 9],
-    decoyCffStates: 9,
-    jtDecoyCount: 22,
+    fakeProtoInstRange: [14, 24],
+    fakeProtoConstRange: [8, 14],
+    childFakeProtoChance: 20,
+    maxOpaqueBlocks: 6,
+    childOpaqueChance: 30,
+    opaqueJunkRange: [8, 14],
+    rootDeadTailRange: [18, 28],
+    childDeadTailRange: [8, 14],
+    rootMinConsts: 24,
+    rootExtraConsts: [6, 10],
+    childExtraConsts: [3, 6],
+    decoyCffStates: 8,
+    jtDecoyCount: 14,
     shuffleBlocks: true,
     enableBlockEncrypt: true,
     minBlockEncryptLen: 2,
     enableInstUnpack: true,
-    instUnpackChance: 55,
+    instUnpackChance: 50,
     enableVkNum: true,
     enableStringSlice: true,
     maxSlicedStrings: 80,
@@ -258,37 +224,73 @@ export const VM_DENSITY_PROFILES = Object.freeze({
     enableSuperinst: true,
     fastHotLoops: true,
   }),
-  max: Object.freeze({
-    id: 'max',
+  heavy: Object.freeze({
+    id: 'heavy',
     vmBanks: 4,
-    polyOps: POLY_OPS_MAX,
+    polyOps: POLY_OPS_HEAVY,
     polyVariants: 2,
     hotLoopPolyLimit: 1,
-    decoyOpCount: 36,
-    preFakeProtos: [4, 7],
-    postFakeProtos: [3, 5],
-    fakeProtoMaxDepth: 2,
-    fakeProtoInstRange: [28, 50],
-    fakeProtoConstRange: [16, 28],
-    childFakeProtoChance: 40,
-    maxOpaqueBlocks: 12,
-    opaqueJunkRange: [18, 30],
-    rootDeadTailRange: [54, 80],
-    childDeadTailRange: [20, 34],
-    rootMinConsts: 56,
-    rootExtraConsts: [16, 28],
-    childExtraConsts: [10, 18],
-    decoyCffStates: 12,
-    jtDecoyCount: 36,
+    decoyOpCount: 28,
+    preFakeProtos: [3, 5],
+    postFakeProtos: [2, 4],
+    fakeProtoMaxDepth: 1,
+    fakeProtoInstRange: [22, 38],
+    fakeProtoConstRange: [12, 20],
+    childFakeProtoChance: 35,
+    maxOpaqueBlocks: 10,
+    childOpaqueChance: 45,
+    opaqueJunkRange: [14, 24],
+    rootDeadTailRange: [36, 54],
+    childDeadTailRange: [12, 22],
+    rootMinConsts: 38,
+    rootExtraConsts: [10, 18],
+    childExtraConsts: [6, 12],
+    decoyCffStates: 10,
+    jtDecoyCount: 26,
     shuffleBlocks: true,
     enableBlockEncrypt: true,
     minBlockEncryptLen: 2,
     enableInstUnpack: true,
-    instUnpackChance: 72,
+    instUnpackChance: 65,
     enableVkNum: true,
     enableStringSlice: true,
-    maxSlicedStrings: 130,
+    maxSlicedStrings: 160,
     keyStepCount: 3,
+    enableSuperinst: true,
+    fastHotLoops: true,
+  }),
+  max: Object.freeze({
+    id: 'max',
+    vmBanks: 5,
+    polyOps: POLY_OPS_MAX,
+    polyVariants: 3,
+    hotLoopPolyLimit: 1,
+    decoyOpCount: 36,
+    preFakeProtos: [5, 8],
+    postFakeProtos: [4, 6],
+    fakeProtoMaxDepth: 2,
+    fakeProtoInstRange: [30, 54],
+    fakeProtoConstRange: [16, 28],
+    childFakeProtoChance: 45,
+    maxOpaqueBlocks: 14,
+    childOpaqueChance: 60,
+    opaqueJunkRange: [18, 30],
+    rootDeadTailRange: [56, 84],
+    childDeadTailRange: [18, 32],
+    rootMinConsts: 64,
+    rootExtraConsts: [18, 30],
+    childExtraConsts: [10, 18],
+    decoyCffStates: 14,
+    jtDecoyCount: 40,
+    shuffleBlocks: true,
+    enableBlockEncrypt: true,
+    minBlockEncryptLen: 2,
+    enableInstUnpack: true,
+    instUnpackChance: 78,
+    enableVkNum: true,
+    enableStringSlice: true,
+    maxSlicedStrings: 400,
+    keyStepCount: 4,
     enableSuperinst: true,
     fastHotLoops: true,
   }),
@@ -301,7 +303,7 @@ export function normalizeVmDensity(raw) {
       return key;
     }
   }
-  return 'heavy';
+  return 'max';
 }
 
 function shuffleArray(arr) {
@@ -313,10 +315,6 @@ function shuffleArray(arr) {
   return copy;
 }
 
-/**
- * Deterministically shuffles the 85 ASCII codepoints via safe 53-bit LCG
- * so the Luau runtime reconstructs the Base85 map with ZERO static alphabet string.
- */
 function deriveProceduralBase85Alphabet(seed, mul, inc) {
   const codes = [...B85_BASE_CODES];
   let st = seed >>> 0;
@@ -328,16 +326,6 @@ function deriveProceduralBase85Alphabet(seed, mul, inc) {
     codes[j] = tmp;
   }
   return codes.map((c) => String.fromCharCode(c)).join('');
-}
-
-function deriveRc4Key(seed, mul, inc) {
-  const key = new Array(16);
-  let s = seed >>> 0;
-  for (let i = 0; i < 16; i++) {
-    s = (s * mul + inc) % 4294967296;
-    key[i] = (s >>> 16) & 0xff;
-  }
-  return key;
 }
 
 function createStreamCipherConfig() {
@@ -388,6 +376,20 @@ export function initProtoVk(vKey, protoKey, vkInitMul) {
 export function stepVk(vk, salt, vkStepMul, vkStepAdd, vkStepShift) {
   const next = (vk * vkStepMul + vkStepAdd + salt) % 536870912;
   return ((next ^ (next >>> vkStepShift)) & 0x1fffffff) >>> 0;
+}
+
+/**
+ * Per-block dynamic fetch deltas derived from vk2 (matches Luau runtime bit-for-bit).
+ * Returns [dOp, d0, d1, d2].
+ */
+export function computeFetchDeltas(vk2, fc) {
+  const v = vk2 >>> 0;
+  return [
+    ((v ^ (v >>> fc.shOp)) & 511) >>> 0,
+    ((v >>> fc.sh0) & 127) >>> 0,
+    ((v >>> fc.sh1) & 127) >>> 0,
+    ((v >>> fc.sh2) & 127) >>> 0,
+  ];
 }
 
 function buildVmBank(bankIndex, stateId, profile, polySet) {
@@ -458,9 +460,17 @@ function buildVmBank(bankIndex, stateId, profile, polySet) {
   }
 
   const colPerm = shuffleArray([0, 1, 2, 3]);
-  // Per-bank sparse wire transform (hides dense 0..N opcode numbering)
   const opMul = 2 * crypto.randomInt(67, 240) + 1;
   const opOff = crypto.randomInt(1200, 9800);
+
+  // Per-bank fetch masking signs (+1 / -1) and delta-lane mapping (permutation of [1, 2, 3])
+  const fetchSign = [
+    crypto.randomInt(0, 2) === 0 ? 1 : -1,
+    crypto.randomInt(0, 2) === 0 ? 1 : -1,
+    crypto.randomInt(0, 2) === 0 ? 1 : -1,
+    crypto.randomInt(0, 2) === 0 ? 1 : -1,
+  ];
+  const fetchDeltaPerm = shuffleArray([1, 2, 3]);
 
   return {
     bankIndex,
@@ -468,6 +478,8 @@ function buildVmBank(bankIndex, stateId, profile, polySet) {
     colPerm,
     opMul,
     opOff,
+    fetchSign,
+    fetchDeltaPerm,
     allSlots,
     opAliases,
     decoySlots,
@@ -478,12 +490,11 @@ function buildVmBank(bankIndex, stateId, profile, polySet) {
   };
 }
 
-export function createBuildLayout(rawDensity = 'heavy') {
+export function createBuildLayout(rawDensity = 'max') {
   const density = normalizeVmDensity(rawDensity);
   const profile = VM_DENSITY_PROFILES[density];
   const polySet = new Set(profile.polyOps);
 
-  // Procedural Base85 alphabet (zero static 85-char literal in Luau output)
   const b85Seed = crypto.randomInt(100000, 0x7fffffff);
   const b85Mul = 4 * crypto.randomInt(25000, 240000) + 1;
   const b85Inc = 2 * crypto.randomInt(5000, 490000) + 1;
@@ -504,10 +515,28 @@ export function createBuildLayout(rawDensity = 'heavy') {
     bank.colPerm = [opCol, rest[0], rest[1], rest[2]];
   });
 
-  const rc4Seed = crypto.randomInt(100000, 0x7fffffff);
-  const rc4Mul = 4 * crypto.randomInt(25000, 240000) + 1;
-  const rc4Inc = 2 * crypto.randomInt(5000, 490000) + 1;
-  const rc4Key = deriveRc4Key(rc4Seed, rc4Mul, rc4Inc);
+  // Per-build 4-lane ARX-SBox outer cipher configuration (replaces standard RC4)
+  const outerCipher = {
+    seeds: [
+      crypto.randomInt(0x100000, 0x7fffffff),
+      crypto.randomInt(0x100000, 0x7fffffff),
+      crypto.randomInt(0x100000, 0x7fffffff),
+      crypto.randomInt(0x100000, 0x7fffffff),
+    ],
+    mul: 2 * crypto.randomInt(32768, 262140) + 1,
+    add: crypto.randomInt(0x100000, 0x7fffffff),
+    rot1: crypto.randomInt(3, 15),
+    rot2: crypto.randomInt(15, 27),
+    shiftK: crypto.randomInt(8, 22),
+  };
+
+  // Per-build fetch delta bit-shifts
+  const fetchCfg = {
+    shOp: crypto.randomInt(5, 14),
+    sh0: crypto.randomInt(0, 7),
+    sh1: crypto.randomInt(7, 15),
+    sh2: crypto.randomInt(15, 22),
+  };
 
   const tagPool = shuffleArray(Array.from({ length: 230 }, (_, i) => i + 15));
   const tags = {
@@ -518,13 +547,21 @@ export function createBuildLayout(rawDensity = 'heavy') {
     str: tagPool[4],
   };
 
-  const headerOrder = shuffleArray(['numParams', 'isVararg', 'maxReg', 'protoKey', 'entryVm']);
+  const headerOrder = shuffleArray([
+    'numParams',
+    'isVararg',
+    'maxReg',
+    'regBase',
+    'protoKey',
+    'entryVm',
+  ]);
   const sectionOrder = shuffleArray(['consts', 'code', 'upvalues', 'protos', 'jt']);
 
   const slotNames = [
     'numParams',
     'isVararg',
     'maxReg',
+    'regBase',
     'K',
     'SB',
     'sOff',
@@ -542,7 +579,7 @@ export function createBuildLayout(rawDensity = 'heavy') {
     'blob',
     'blobSalt',
   ];
-  const protoSlotCap = crypto.randomInt(21, 29);
+  const protoSlotCap = crypto.randomInt(23, 31);
   const slotIndices = shuffleArray(Array.from({ length: protoSlotCap }, (_, i) => i + 1));
   const protoSlots = {};
   slotNames.forEach((n, i) => {
@@ -592,15 +629,13 @@ export function createBuildLayout(rawDensity = 'heavy') {
     b85Mul,
     b85Inc,
     b85Alpha,
+    outerCipher,
+    fetchCfg,
     vmBanks,
     allSlots: vmBanks[0].allSlots,
     opAliases: vmBanks[0].opAliases,
     decoySlots: vmBanks[0].decoySlots,
     pickSlot: vmBanks[0].pickSlot,
-    rc4Seed,
-    rc4Mul,
-    rc4Inc,
-    rc4Key,
     tags,
     headerOrder,
     sectionOrder,
@@ -661,10 +696,6 @@ export function createBuildLayout(rawDensity = 'heavy') {
   };
 }
 
-/**
- * Assigns final 8-bit raw IDs + sparse per-bank wire IDs (with hot/cold split)
- * and patches every instruction's final wire opcode.
- */
 export function finalizeOpcodeLayout(buildLayout, mainProto) {
   const { vmBanks } = buildLayout;
 
@@ -724,4 +755,4 @@ export function finalizeOpcodeLayout(buildLayout, mainProto) {
     }
   }
   patchProtoOps(mainProto);
-    }
+}
