@@ -468,10 +468,10 @@ function fuseBlockSuperinstructions(insts) {
 }
 
 /**
- * Super-Flow Block Transformer (v4.0):
- * - Differential edge-keyed FLOW_GO: a = targetSalt ^ srcVk2 (blocks cannot be decrypted out of execution order)
+ * Super-Flow Block Transformer (v3.0):
+ * - True on-the-fly DECRYPT_BLK (zero in-place bytecode mutation, guaranteed blkRem == 0 at every branch/exit)
+ * - Differential edge-keyed FLOW_GO (targetSalt XOR srcVk2)
  * - Per-block vk2 drives dynamic fetch masking in serializer & runtime
- * - Fast hot-loop jumps within same bank & same vk2
  */
 function transformBlocks(
   rawCode,
@@ -520,6 +520,7 @@ function transformBlocks(
     const endPc = b + 1 < blockCount ? leaders[b + 1] - 1 : n;
     let insts = rawCode.slice(startPc - 1, endPc);
     const lastOp = insts[insts.length - 1].opName;
+    const endsWithCondJump = JUMP_OPS.has(lastOp) && !UNCONDITIONAL_END_OPS.has(lastOp);
     const fallsThrough = b + 1 < blockCount && !UNCONDITIONAL_END_OPS.has(lastOp);
     const isPrologue = prologueLen > 0 && startPc === 1;
     const isDeadTail = deadTailStartPc !== null && startPc >= deadTailStartPc;
@@ -544,6 +545,7 @@ function transformBlocks(
       index: b,
       origStartPc: startPc,
       insts,
+      endsWithCondJump,
       fallsThrough,
       nextBlock: b + 1,
       isPrologue,
@@ -556,7 +558,6 @@ function transformBlocks(
     });
   }
 
-  // Assign VM bank & per-block rolling key vk2 (contiguous hot loops share one bank & vk2)
   const initVk2 = initProtoVk(buildLayout.vKey2, protoKey, buildLayout.vk2InitMul);
   let activeLoopBank = -1;
   let activeLoopSalt = 0;
@@ -658,6 +659,9 @@ function transformBlocks(
       }
     }
 
+    // Track pre-fallthrough length so on-the-fly DECRYPT_BLK stops strictly at any conditional jump
+    const preFallthroughLen = blk.insts.length;
+
     if (blk.fallsThrough) {
       if (canFastHotJump(blk, blk.nextBlock)) {
         const isPhysicallyNext = pos + 1 < order.length && order[pos + 1] === blk.nextBlock;
@@ -693,28 +697,31 @@ function transformBlocks(
       }
     }
 
-    if (
-      profile.enableBlockEncrypt &&
-      !blk.isPrologue &&
-      !blk.isDeadTail &&
-      blk.insts.length >= profile.minBlockEncryptLen
-    ) {
-      const rawSeed = crypto.randomInt(0x1000, 0x1fffffff);
-      const maskedSeed = (rawSeed ^ postPrologueVk ^ blk.blockVk2) >>> 0;
-      const encLen = blk.insts.length;
-      blk.insts.unshift({
-        opName: 'DECRYPT_BLK',
-        a: maskedSeed,
-        b: encLen,
-        c: 0,
-        encryptSeed: rawSeed,
-        blockVk2: blk.blockVk2,
-        loopDepth: blk.maxLoopDepth,
-        isDead: blk.isDead,
-        isDecoy: false,
-        isFusedTail: false,
-      });
-      stats.instructions++;
+    if (profile.enableBlockEncrypt && !blk.isPrologue && !blk.isDeadTail) {
+      const encryptPhysSpan = blk.endsWithCondJump ? preFallthroughLen : blk.insts.length;
+      let encLogicalCount = 0;
+      for (let k = 0; k < encryptPhysSpan; k++) {
+        if (!blk.insts[k].isFusedTail) encLogicalCount++;
+      }
+
+      if (encLogicalCount >= profile.minBlockEncryptLen) {
+        const rawSeed = crypto.randomInt(0x1000, 0x1fffffff);
+        const maskedSeed = (rawSeed ^ postPrologueVk ^ blk.blockVk2) >>> 0;
+        blk.insts.unshift({
+          opName: 'DECRYPT_BLK',
+          a: maskedSeed,
+          b: encLogicalCount,
+          c: 0,
+          encryptSeed: rawSeed,
+          encryptPhysSpan,
+          blockVk2: blk.blockVk2,
+          loopDepth: blk.maxLoopDepth,
+          isDead: blk.isDead,
+          isDecoy: false,
+          isFusedTail: false,
+        });
+        stats.instructions++;
+      }
     }
   }
 
@@ -790,7 +797,6 @@ function transformBlocks(
         if (isFastSameLoop) {
           inst.b = blockNewStartPc[tIdx];
         } else {
-          // Key trampoline by (vmIdx, srcBlockVk2, targetBlock) for differential edge-keyed FLOW_GO
           const tKey = `${inst.vmIdx}:${inst.blockVk2}:${tIdx}`;
           if (!trampolineMap.has(tKey)) {
             const tramp = {
@@ -906,7 +912,6 @@ function transformBlocks(
     rawToFinalJtIdx[oldPos] = newPos + 1;
   }
 
-  // Differential edge-keyed FLOW_GO: a = targetSalt ^ srcBlockVk2
   for (const inst of allFlowInsts) {
     const entry = jtRawEntries[inst.jtRawIdx];
     const finalJtIdx = rawToFinalJtIdx[inst.jtRawIdx];
@@ -1074,7 +1079,6 @@ export function compileChunkToBytecode(chunk, buildLayout) {
     stats.functions++;
     const isRoot = parentCtx === null;
     const protoKey = crypto.randomInt(1, 255);
-    // Per-prototype randomized register base (defeats fixed R[1..N] static decompiler lifting)
     const regBase = crypto.randomInt(7, 96);
     const code = [];
     const consts = [];
@@ -1210,11 +1214,13 @@ export function compileChunkToBytecode(chunk, buildLayout) {
       return addAsciiConst(pickRandom(DECOY_STRINGS));
     }
 
+    // Distributed Silent Anti-Tamper: each KEY_STEP carries a random C-closure probe index (1..8)
     let postPrologueVk = initProtoVk(buildLayout.vKey, protoKey, buildLayout.vkInitMul);
     const keyStepCount = Math.max(1, profile.keyStepCount ?? 3);
     for (let ks = 0; ks < keyStepCount; ks++) {
       const salt = crypto.randomInt(1000, 0x1fffffff);
-      emit('KEY_STEP', salt, 0, 0);
+      const probeIdx = crypto.randomInt(1, 9);
+      emit('KEY_STEP', salt, probeIdx, 0);
       postPrologueVk = stepVk(
         postPrologueVk,
         salt,
