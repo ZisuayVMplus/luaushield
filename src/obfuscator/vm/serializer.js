@@ -193,9 +193,27 @@ export function serializeAndEncryptBytecode(mainProto, buildLayout) {
   const rng = createFastRng();
   const { tags, vmBanks, colOff, colSign, blkCipher, strCipher, blobCipher } = buildLayout;
 
+  // Per-build randomized masks, shifts, biases, and signs (eliminates static signatures)
   const unpackMaskA = rng.int(0x100000, 0x0fffffff);
   const unpackMaskB = rng.int(0x1000, 0xfffff);
   const unpackMaskC = rng.int(0x1000, 0xfffff);
+  const unpackBias = rng.int(131, 509);
+  const unpackShiftB = rng.int(2, 7);
+  const unpackShiftC = rng.int(7, 10);
+
+  const blkShifts = [
+    rng.int(0, 4),
+    rng.int(6, 10),
+    rng.int(12, 16),
+    rng.int(18, 22),
+  ];
+  const blkSigns = [
+    rng.int(0, 2) === 0 ? 1 : -1,
+    rng.int(0, 2) === 0 ? 1 : -1,
+    rng.int(0, 2) === 0 ? 1 : -1,
+    rng.int(0, 2) === 0 ? 1 : -1,
+  ];
+
   const jtMask = rng.int(0x100000, 0x3fffffff);
   const jtStep = 2 * rng.int(100, 50000) + 1;
 
@@ -213,6 +231,11 @@ export function serializeAndEncryptBytecode(mainProto, buildLayout) {
   buildLayout.unpackMaskA = unpackMaskA;
   buildLayout.unpackMaskB = unpackMaskB;
   buildLayout.unpackMaskC = unpackMaskC;
+  buildLayout.unpackBias = unpackBias;
+  buildLayout.unpackShiftB = unpackShiftB;
+  buildLayout.unpackShiftC = unpackShiftC;
+  buildLayout.blkShifts = blkShifts;
+  buildLayout.blkSigns = blkSigns;
   buildLayout.jtMask = jtMask;
   buildLayout.jtStep = jtStep;
   buildLayout.rMod1 = rMod1;
@@ -341,6 +364,7 @@ export function serializeAndEncryptBytecode(mainProto, buildLayout) {
         const colsFlat = new Float64Array(codeLen * 4);
         const phys = [0, 0, 0];
 
+        // Pass 1: Write per-bank sparse wire opcode + permuted operands
         for (let idx = 0; idx < codeLen; idx++) {
           const inst = proto.code[idx];
           const bank = vmBanks[inst.vmIdx ?? 0];
@@ -358,31 +382,40 @@ export function serializeAndEncryptBytecode(mainProto, buildLayout) {
           colsFlat[base + bank.colPerm[3]] = phys[2];
         }
 
+        // Pass 1.5: Wrap eligible instructions with dual-key UNPACK_INST (packs 8-bit rawOpId)
         for (let idx = 0; idx < codeLen; idx++) {
           const inst = proto.code[idx];
           if (!inst.canUnpack) continue;
 
           const bank = vmBanks[inst.vmIdx ?? 0];
           const base = idx * 4;
-          const origOp = colsFlat[base + bank.colPerm[0]];
+          const origRawOp = inst.rawOpId;
           const origP0 = colsFlat[base + bank.colPerm[1]];
           const origP1 = colsFlat[base + bank.colPerm[2]];
           const origP2 = colsFlat[base + bank.colPerm[3]];
 
           if (
-            origOp < 0 || origOp > 255 ||
-            origP0 < -128 || origP0 > 1048000 ||
-            origP1 < -128 || origP1 > 1048000 ||
-            origP2 < -128 || origP2 > 1048000
+            origRawOp < 0 || origRawOp > 255 ||
+            origP0 < -128 || origP0 > 1047000 ||
+            origP1 < -128 || origP1 > 1047000 ||
+            origP2 < -128 || origP2 > 1047000
           ) {
             continue;
           }
 
           const combinedVk = (protoVk ^ (inst.blockVk2 ?? 0)) >>> 0;
-          const packed0 = (((origOp & 0xff) << 20) | ((origP0 + 128) & 0xfffff)) >>> 0;
+          const packed0 = (((origRawOp & 0xff) << 20) | ((origP0 + unpackBias) & 0xfffff)) >>> 0;
           const uA = (packed0 ^ (combinedVk & 0x0fffffff) ^ unpackMaskA) >>> 0;
-          const uB = (((origP1 + 128) & 0xfffff) ^ ((combinedVk >>> 4) & 0xfffff) ^ unpackMaskB) >>> 0;
-          const uC = (((origP2 + 128) & 0xfffff) ^ ((combinedVk >>> 9) & 0xfffff) ^ unpackMaskC) >>> 0;
+          const uB =
+            (((origP1 + unpackBias) & 0xfffff) ^
+              ((combinedVk >>> unpackShiftB) & 0xfffff) ^
+              unpackMaskB) >>>
+            0;
+          const uC =
+            (((origP2 + unpackBias) & 0xfffff) ^
+              ((combinedVk >>> unpackShiftC) & 0xfffff) ^
+              unpackMaskC) >>>
+            0;
 
           const uList = bank.opAliases.UNPACK_INST;
           const uSlotIdx = uList.length === 1 ? uList[0] : uList[rng.int(0, uList.length)];
@@ -393,12 +426,13 @@ export function serializeAndEncryptBytecode(mainProto, buildLayout) {
           phys[uPerm[1]] = uB;
           phys[uPerm[2]] = uC;
 
-          colsFlat[base + bank.colPerm[0]] = uSlot.id;
+          colsFlat[base + bank.colPerm[0]] = uSlot.wireId;
           colsFlat[base + bank.colPerm[1]] = phys[0];
           colsFlat[base + bank.colPerm[2]] = phys[1];
           colsFlat[base + bank.colPerm[3]] = phys[2];
         }
 
+        // Pass 2: Per-block self-modifying encryption with randomized shifts & signs
         for (let idx = 0; idx < codeLen; idx++) {
           const inst = proto.code[idx];
           if (inst.opName === 'DECRYPT_BLK' && typeof inst.encryptSeed === 'number') {
@@ -407,14 +441,15 @@ export function serializeAndEncryptBytecode(mainProto, buildLayout) {
             for (let step = 1; step <= encLen; step++) {
               k = stepStreamCipher(k, blkCipher);
               const tBase = (idx + step) * 4;
-              colsFlat[tBase] += k & 255;
-              colsFlat[tBase + 1] -= (k >>> 7) & 255;
-              colsFlat[tBase + 2] += (k >>> 14) & 255;
-              colsFlat[tBase + 3] -= (k >>> 21) & 255;
+              colsFlat[tBase] += blkSigns[0] * ((k >>> blkShifts[0]) & 255);
+              colsFlat[tBase + 1] += blkSigns[1] * ((k >>> blkShifts[1]) & 255);
+              colsFlat[tBase + 2] += blkSigns[2] * ((k >>> blkShifts[2]) & 255);
+              colsFlat[tBase + 3] += blkSigns[3] * ((k >>> blkShifts[3]) & 255);
             }
           }
         }
 
+        // Pass 3: Zigzag VarInt serialization with rolling offsets
         for (let idx = 0; idx < codeLen; idx++) {
           const pc = idx + 1;
           const base = idx * 4;
