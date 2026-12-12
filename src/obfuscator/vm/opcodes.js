@@ -1,8 +1,11 @@
 import crypto from 'node:crypto';
 
-// 85-char pure-ASCII Luau-safe alphabet (zero quotes, backslashes, or brackets)
-export const B85_BASE_ALPHABET =
-  '0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ.-:+=^!/*?&<>(){}@%$#_~';
+// 85-char pure-ASCII Luau-safe codepoints (33..126 minus ", ', ,, ;, [, \, ], `, |)
+const B85_EXCLUDED = new Set([34, 39, 44, 59, 91, 92, 93, 96, 124]);
+export const B85_BASE_CODES = Object.freeze(
+  Array.from({ length: 94 }, (_, i) => i + 33).filter((c) => !B85_EXCLUDED.has(c)),
+);
+export const B85_BASE_ALPHABET = B85_BASE_CODES.map((c) => String.fromCharCode(c)).join('');
 
 export const BUILTIN_GLOBAL_OPS = Object.freeze({
   game: 'LOAD_GAME',
@@ -34,7 +37,6 @@ export const SUPER_OP_NAMES = Object.freeze([
   'FUSE_GETF_CALL1',
   'FUSE_LOADK_SETF',
   'FUSE_GETF_GETT',
-  // High-frequency Roblox/Luau fused superinstructions
   'FUSE_SELF_CALL1',
   'FUSE_LOADK_CALL2',
   'FUSE_MOVE_CALL2',
@@ -120,7 +122,6 @@ export const OP_NAMES = [
   'FORLOOP',
   'FORGPREP',
   'FORGLOOP',
-  // Direct Roblox/Luau builtin loaders (hides global names from String Vault)
   'LOAD_GAME',
   'LOAD_WS',
   'LOAD_INST',
@@ -135,14 +136,12 @@ export const OP_NAMES = [
   'LOAD_STR',
   'LOAD_BIT32',
   'LOAD_TBL',
-  // Super-Flow state machine, dual-key stepping & self-modifying bytecode
   'NOP',
   'KEY_STEP',
   'DECRYPT_BLK',
   'UNPACK_INST',
   'FLOW_GO',
   'VK_OPAQUE',
-  // Fused superinstructions (20 pairs executed in 1 dispatch)
   'FUSE_LOADK2',
   'FUSE_MOVE2',
   'FUSE_GETF2',
@@ -197,7 +196,7 @@ export const VM_DENSITY_PROFILES = Object.freeze({
     polyOps: POLY_OPS_NORMAL,
     polyVariants: 2,
     hotLoopPolyLimit: 1,
-    decoyOpCount: 12,
+    decoyOpCount: 14,
     preFakeProtos: [1, 2],
     postFakeProtos: [1, 2],
     fakeProtoMaxDepth: 0,
@@ -211,8 +210,8 @@ export const VM_DENSITY_PROFILES = Object.freeze({
     rootMinConsts: 18,
     rootExtraConsts: [4, 8],
     childExtraConsts: [2, 5],
-    decoyCffStates: 5,
-    jtDecoyCount: 10,
+    decoyCffStates: 6,
+    jtDecoyCount: 12,
     shuffleBlocks: true,
     enableBlockEncrypt: true,
     minBlockEncryptLen: 2,
@@ -231,7 +230,7 @@ export const VM_DENSITY_PROFILES = Object.freeze({
     polyOps: POLY_OPS_HEAVY,
     polyVariants: 2,
     hotLoopPolyLimit: 1,
-    decoyOpCount: 22,
+    decoyOpCount: 24,
     preFakeProtos: [2, 4],
     postFakeProtos: [2, 3],
     fakeProtoMaxDepth: 1,
@@ -245,8 +244,8 @@ export const VM_DENSITY_PROFILES = Object.freeze({
     rootMinConsts: 30,
     rootExtraConsts: [8, 14],
     childExtraConsts: [4, 9],
-    decoyCffStates: 7,
-    jtDecoyCount: 20,
+    decoyCffStates: 9,
+    jtDecoyCount: 22,
     shuffleBlocks: true,
     enableBlockEncrypt: true,
     minBlockEncryptLen: 2,
@@ -265,7 +264,7 @@ export const VM_DENSITY_PROFILES = Object.freeze({
     polyOps: POLY_OPS_MAX,
     polyVariants: 2,
     hotLoopPolyLimit: 1,
-    decoyOpCount: 34,
+    decoyOpCount: 36,
     preFakeProtos: [4, 7],
     postFakeProtos: [3, 5],
     fakeProtoMaxDepth: 2,
@@ -279,8 +278,8 @@ export const VM_DENSITY_PROFILES = Object.freeze({
     rootMinConsts: 56,
     rootExtraConsts: [16, 28],
     childExtraConsts: [10, 18],
-    decoyCffStates: 10,
-    jtDecoyCount: 34,
+    decoyCffStates: 12,
+    jtDecoyCount: 36,
     shuffleBlocks: true,
     enableBlockEncrypt: true,
     minBlockEncryptLen: 2,
@@ -315,8 +314,22 @@ function shuffleArray(arr) {
 }
 
 /**
- * Deterministically derives 16-byte RC4 key via safe 53-bit LCG (reconstructed in Luau with zero static table).
+ * Deterministically shuffles the 85 ASCII codepoints via safe 53-bit LCG
+ * so the Luau runtime reconstructs the Base85 map with ZERO static alphabet string.
  */
+function deriveProceduralBase85Alphabet(seed, mul, inc) {
+  const codes = [...B85_BASE_CODES];
+  let st = seed >>> 0;
+  for (let i = 84; i >= 1; i--) {
+    st = (st * mul + inc) % 4294967296;
+    const j = st % (i + 1);
+    const tmp = codes[i];
+    codes[i] = codes[j];
+    codes[j] = tmp;
+  }
+  return codes.map((c) => String.fromCharCode(c)).join('');
+}
+
 function deriveRc4Key(seed, mul, inc) {
   const key = new Array(16);
   let s = seed >>> 0;
@@ -327,10 +340,6 @@ function deriveRc4Key(seed, mul, inc) {
   return key;
 }
 
-/**
- * Generates an independent per-build 29-bit ARX-LCG stream cipher configuration.
- * Exact 53-bit float64 arithmetic guarantees bit-for-bit identical output in JS and Luau.
- */
 function createStreamCipherConfig() {
   return {
     mode: crypto.randomInt(0, 3),
@@ -344,9 +353,6 @@ function createStreamCipherConfig() {
   };
 }
 
-/**
- * Polymorphic 29-bit stream mixer.
- */
 export function stepStreamCipher(k, cfg) {
   let x = k & 0x1fffffff;
   if (cfg.mode === 0) {
@@ -366,9 +372,6 @@ export function stepStreamCipher(k, cfg) {
   return x >>> 0;
 }
 
-/**
- * Legacy 29-bit xorshift PRNG retained for backwards compatibility.
- */
 export function xorshift29(k) {
   let x = k & 0x1fffffff;
   x = (x ^ ((x << 13) >>> 0)) & 0x1fffffff;
@@ -377,17 +380,11 @@ export function xorshift29(k) {
   return x >>> 0;
 }
 
-/**
- * Deterministic 29-bit initial execution key per prototype (exact 53-bit double math).
- */
 export function initProtoVk(vKey, protoKey, vkInitMul) {
   const prod = (protoKey * vkInitMul) % 536870912;
   return ((vKey ^ prod) & 0x1fffffff) >>> 0;
 }
 
-/**
- * Deterministic 29-bit key evolution step (executed by KEY_STEP / FLOW_GO opcodes).
- */
 export function stepVk(vk, salt, vkStepMul, vkStepAdd, vkStepShift) {
   const next = (vk * vkStepMul + vkStepAdd + salt) % 536870912;
   return ((next ^ (next >>> vkStepShift)) & 0x1fffffff) >>> 0;
@@ -408,6 +405,7 @@ function buildVmBank(bankIndex, stateId, profile, polySet) {
       name,
       variant: 0,
       id: -1,
+      wireId: -1,
       weight: 0,
       perm: shuffleArray([0, 1, 2]),
       perm2: superSet.has(name) ? shuffleArray([0, 1, 2]) : null,
@@ -423,6 +421,7 @@ function buildVmBank(bankIndex, stateId, profile, polySet) {
           name,
           variant: v,
           id: -1,
+          wireId: -1,
           weight: 0,
           perm: shuffleArray([0, 1, 2]),
           perm2: superSet.has(name) ? shuffleArray([0, 1, 2]) : null,
@@ -440,6 +439,7 @@ function buildVmBank(bankIndex, stateId, profile, polySet) {
       name: `DECOY_${i}`,
       variant: i,
       id: -1,
+      wireId: -1,
       weight: 0,
       perm: shuffleArray([0, 1, 2]),
       perm2: null,
@@ -458,17 +458,23 @@ function buildVmBank(bankIndex, stateId, profile, polySet) {
   }
 
   const colPerm = shuffleArray([0, 1, 2, 3]);
+  // Per-bank sparse wire transform (hides dense 0..N opcode numbering)
+  const opMul = 2 * crypto.randomInt(67, 240) + 1;
+  const opOff = crypto.randomInt(1200, 9800);
 
   return {
     bankIndex,
     stateId,
     colPerm,
+    opMul,
+    opOff,
     allSlots,
     opAliases,
     decoySlots,
     pickSlot,
     hotSplit: null,
     nopOpId: 0,
+    nopWireId: 0,
   };
 }
 
@@ -477,10 +483,12 @@ export function createBuildLayout(rawDensity = 'heavy') {
   const profile = VM_DENSITY_PROFILES[density];
   const polySet = new Set(profile.polyOps);
 
-  // Per-build shuffled Base85 alphabet (85 safe ASCII chars)
-  const b85Alpha = shuffleArray(B85_BASE_ALPHABET.split('')).join('');
+  // Procedural Base85 alphabet (zero static 85-char literal in Luau output)
+  const b85Seed = crypto.randomInt(100000, 0x7fffffff);
+  const b85Mul = 4 * crypto.randomInt(25000, 240000) + 1;
+  const b85Inc = 2 * crypto.randomInt(5000, 490000) + 1;
+  const b85Alpha = deriveProceduralBase85Alphabet(b85Seed, b85Mul, b85Inc);
 
-  // Bank state IDs strictly < 1024 (10-bit field inside encrypted JT entries)
   const bankStateIds = [];
   while (bankStateIds.length < profile.vmBanks) {
     const cand = crypto.randomInt(107, 983);
@@ -489,7 +497,6 @@ export function createBuildLayout(rawDensity = 'heavy') {
 
   const vmBanks = bankStateIds.map((stId, idx) => buildVmBank(idx, stId, profile, polySet));
 
-  // Assign each VM bank a distinct opcode column across [c0, c1, c2, c3]
   const opCols = shuffleArray([0, 1, 2, 3]);
   vmBanks.forEach((bank, idx) => {
     const opCol = opCols[idx % 4];
@@ -497,7 +504,6 @@ export function createBuildLayout(rawDensity = 'heavy') {
     bank.colPerm = [opCol, rest[0], rest[1], rest[2]];
   });
 
-  // Procedural RC4 key (zero static key table in output)
   const rc4Seed = crypto.randomInt(100000, 0x7fffffff);
   const rc4Mul = 4 * crypto.randomInt(25000, 240000) + 1;
   const rc4Inc = 2 * crypto.randomInt(5000, 490000) + 1;
@@ -515,7 +521,6 @@ export function createBuildLayout(rawDensity = 'heavy') {
   const headerOrder = shuffleArray(['numParams', 'isVararg', 'maxReg', 'protoKey', 'entryVm']);
   const sectionOrder = shuffleArray(['consts', 'code', 'upvalues', 'protos', 'jt']);
 
-  // Randomized proto table capacity (21..28) so prototype structure size varies every build
   const slotNames = [
     'numParams',
     'isVararg',
@@ -544,19 +549,16 @@ export function createBuildLayout(rawDensity = 'heavy') {
     protoSlots[n] = slotIndices[i];
   });
 
-  // 3 independent polymorphic per-build stream cipher configs
   const blkCipher = createStreamCipherConfig();
   const strCipher = createStreamCipherConfig();
   const blobCipher = createStreamCipherConfig();
 
-  // Safe 53-bit integer LCG for Payload S-Box & dedicated String Vault S-Box
   const sboxSeed = crypto.randomInt(100000, 0x7fffffff);
   const sboxMul = 4 * crypto.randomInt(25000, 240000) + 1;
   const sboxInc = 2 * crypto.randomInt(5000, 490000) + 1;
   const strSboxMul = 4 * crypto.randomInt(25000, 240000) + 1;
   const strSboxInc = 2 * crypto.randomInt(5000, 490000) + 1;
 
-  // 32-bit ARX + FNV-1a Integrity Mixer (arxMul <= 2^19 guarantees exact 53-bit double multiply)
   const arxSeed = crypto.randomInt(0x1000000, 0x7fffffff);
   const arxMul = 2 * crypto.randomInt(32768, 262140) + 1;
   const arxAdd = crypto.randomInt(0x100000, 0x7fffffff);
@@ -566,7 +568,6 @@ export function createBuildLayout(rawDensity = 'heavy') {
   const arxFallback = crypto.randomInt(0x100000, 0x7fffffff);
   const arxByteStep = 2 * crypto.randomInt(5, 117) + 1;
 
-  // Dual 29-bit Execution-Path Dynamic Keys (vk1 = proto key, vk2 = per-block rolling key)
   const vKey = crypto.randomInt(0x100000, 0x1fffffff);
   const vkInitMul = 2 * crypto.randomInt(32768, 524280) + 1;
   const vkStepMul = 2 * crypto.randomInt(32768, 524280) + 1;
@@ -587,6 +588,9 @@ export function createBuildLayout(rawDensity = 'heavy') {
   return {
     density,
     profile,
+    b85Seed,
+    b85Mul,
+    b85Inc,
     b85Alpha,
     vmBanks,
     allSlots: vmBanks[0].allSlots,
@@ -642,7 +646,6 @@ export function createBuildLayout(rawDensity = 'heavy') {
     storedDispMask: 0,
     argKey: crypto.randomInt(17, 243),
     storedArgKey: 0,
-    // Compact [-2000, 2000] column offsets fit cleanly in 2-byte zigzag varints
     colOff: [
       crypto.randomInt(-2000, 2000),
       crypto.randomInt(-2000, 2000),
@@ -659,8 +662,8 @@ export function createBuildLayout(rawDensity = 'heavy') {
 }
 
 /**
- * Assigns final opcode IDs independently per VM bank (with frequency-weighted hot/cold split)
- * and patches every instruction's final numeric opcode.
+ * Assigns final 8-bit raw IDs + sparse per-bank wire IDs (with hot/cold split)
+ * and patches every instruction's final wire opcode.
  */
 export function finalizeOpcodeLayout(buildLayout, mainProto) {
   const { vmBanks } = buildLayout;
@@ -683,18 +686,22 @@ export function finalizeOpcodeLayout(buildLayout, mainProto) {
 
     ordered.forEach((slot, idx) => {
       slot.id = idx;
+      slot.wireId = idx * bank.opMul + bank.opOff;
     });
 
     if (hotTier.length > 0 && coldTier.length > 0) {
+      const pivot = hotAtLow ? hotTier.length : coldTier.length;
       bank.hotSplit = {
         hotAtLow,
-        pivot: hotAtLow ? hotTier.length : coldTier.length,
+        pivot,
+        pivotWire: pivot * bank.opMul + bank.opOff,
       };
     } else {
       bank.hotSplit = null;
     }
 
     bank.nopOpId = bank.allSlots[bank.opAliases.NOP[0]].id;
+    bank.nopWireId = bank.allSlots[bank.opAliases.NOP[0]].wireId;
   }
 
   function patchProtoOps(proto) {
@@ -705,9 +712,11 @@ export function finalizeOpcodeLayout(buildLayout, mainProto) {
       const bank = vmBanks[inst.vmIdx ?? 0];
       if (inst.isFusedTail) {
         const dSlot = bank.decoySlots[crypto.randomInt(0, bank.decoySlots.length)];
-        inst.op = bank.allSlots[dSlot].id;
+        inst.rawOpId = bank.allSlots[dSlot].id;
+        inst.op = bank.allSlots[dSlot].wireId;
       } else {
-        inst.op = bank.allSlots[inst.slot].id;
+        inst.rawOpId = bank.allSlots[inst.slot].id;
+        inst.op = bank.allSlots[inst.slot].wireId;
       }
     }
     for (const child of proto.protos) {
@@ -715,4 +724,4 @@ export function finalizeOpcodeLayout(buildLayout, mainProto) {
     }
   }
   patchProtoOps(mainProto);
-}
+    }
