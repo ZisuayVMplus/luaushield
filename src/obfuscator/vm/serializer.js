@@ -1,5 +1,9 @@
 import crypto from 'node:crypto';
-import { B85_BASE_ALPHABET, stepStreamCipher } from './opcodes.js';
+import {
+  B85_BASE_ALPHABET,
+  computeFetchDeltas,
+  stepStreamCipher,
+} from './opcodes.js';
 
 const C_CLOSURE_SIG = ((91 * 65536 + 67 * 256 + 93) ^ (3 << 24)) >>> 0;
 
@@ -32,6 +36,11 @@ function createFastRng() {
       return min + (nextU32() % (max - min));
     },
   };
+}
+
+function rotl32(x, r) {
+  const u = x >>> 0;
+  return ((u << r) | (u >>> (32 - r))) >>> 0;
 }
 
 /**
@@ -127,12 +136,6 @@ class ByteWriter {
     this.writeVarUint(zigzag);
   }
 
-  writeFloat64(num) {
-    this.ensure(8);
-    this.buf.writeDoubleLE(num, this.len);
-    this.len += 8;
-  }
-
   toBuffer() {
     return this.buf.subarray(0, this.len);
   }
@@ -156,8 +159,7 @@ function computeArxIntegrityHash(bytes, buildLayout, rng) {
   function mixWord(state, word) {
     let x = (state ^ (word >>> 0)) >>> 0;
     x = (x * arxMul) % 4294967296;
-    x = ((x << arxRot1) | (x >>> (32 - arxRot1))) >>> 0;
-    return x >>> 0;
+    return rotl32(x, arxRot1);
   }
 
   let h = arxSeed >>> 0;
@@ -166,7 +168,7 @@ function computeArxIntegrityHash(bytes, buildLayout, rng) {
     h = (h ^ mixedByte) >>> 0;
     h = (h * arxMul) % 4294967296;
     h = (h + arxAdd) % 4294967296;
-    h = ((h << arxRot1) | (h >>> (32 - arxRot1))) >>> 0;
+    h = rotl32(h, arxRot1);
   }
 
   h = (h ^ (h >>> arxShift2)) >>> 0;
@@ -191,9 +193,18 @@ function computeArxIntegrityHash(bytes, buildLayout, rng) {
 
 export function serializeAndEncryptBytecode(mainProto, buildLayout) {
   const rng = createFastRng();
-  const { tags, vmBanks, colOff, colSign, blkCipher, strCipher, blobCipher } = buildLayout;
+  const {
+    tags,
+    vmBanks,
+    colOff,
+    colSign,
+    blkCipher,
+    strCipher,
+    blobCipher,
+    outerCipher,
+    fetchCfg,
+  } = buildLayout;
 
-  // Per-build randomized masks, shifts, biases, and signs (eliminates static signatures)
   const unpackMaskA = rng.int(0x100000, 0x0fffffff);
   const unpackMaskB = rng.int(0x1000, 0xfffff);
   const unpackMaskC = rng.int(0x1000, 0xfffff);
@@ -266,6 +277,8 @@ export function serializeAndEncryptBytecode(mainProto, buildLayout) {
   buildLayout.protoMixMul = protoMixMul;
   let protoMix = protoMixSeed >>> 0;
 
+  const f64Scratch = Buffer.allocUnsafe(8);
+
   function encryptChildBlobInPlace(childBuf, parentVk1, blobSalt) {
     let k = ((buildLayout.vKey ^ buildLayout.vKey2 ^ parentVk1 ^ blobSalt) & 0x1fffffff) >>> 0;
     if (k === 0) k = blobCipher.fallback;
@@ -279,8 +292,54 @@ export function serializeAndEncryptBytecode(mainProto, buildLayout) {
     }
   }
 
+  /**
+   * Writes a string or float64 constant into the per-proto encrypted Vault with
+   * 4-mode byte scrambling (0=direct, 1=reverse, 2=half-rotate, 3=reverse+half-rotate).
+   * Packs (len, mode, isNum) into a single VarUint: len * 8 + mode * 2 + isNum.
+   */
+  function writeVaultEntry(vault, w, rawBytes, isNum, ci, protoKey, protoVk) {
+    const padBefore = rng.int(1, 5);
+    for (let z = 0; z < padBefore; z++) vault.writeByte(rng.int(0, 256));
+
+    const off = vault.len;
+    const len = rawBytes.length;
+    const mode = len > 1 ? rng.int(0, 4) : 0;
+    const mid = Math.floor(len / 2);
+    const salt = rng.int(1000, 0xfffff);
+
+    const baseSeed =
+      (buildLayout.strKey + protoKey * strCipher.pkMul + ci * buildLayout.strIdxStep) %
+      536870912;
+    let k = ((baseSeed ^ protoVk ^ salt) & 0x1fffffff) >>> 0;
+    if (k === 0) k = strCipher.fallback;
+    let prev = (salt ^ protoKey ^ (protoVk & 0xff)) & 0xff;
+
+    vault.ensure(len + 4);
+    for (let j = 0; j < len; j++) {
+      let srcIdx;
+      if (mode === 0) srcIdx = j;
+      else if (mode === 1) srcIdx = len - 1 - j;
+      else if (mode === 2) srcIdx = (j + mid) % len;
+      else srcIdx = (len - 1 - j + mid) % len;
+
+      k = stepStreamCipher(k, strCipher);
+      const ks = ((k & 0xff) ^ ((k >>> strCipher.keyShift) & 0xff) ^ prev) & 0xff;
+      const enc = strSbox[rawBytes[srcIdx]] ^ ks;
+      vault.buf[vault.len++] = enc;
+      prev = enc;
+    }
+
+    const padAfter = rng.int(1, 4);
+    for (let z = 0; z < padAfter; z++) vault.writeByte(rng.int(0, 256));
+
+    const packedLen = len * 8 + mode * 2 + (isNum ? 1 : 0);
+    w.writeVarUint(off);
+    w.writeVarUint(packedLen);
+    w.writeVarUint(salt);
+  }
+
   function serializeProtoToBuffer(proto, isRoot) {
-    const w = new ByteWriter(Math.max(256, proto.code.length * 10 + proto.consts.length * 14));
+    const w = new ByteWriter(Math.max(256, proto.code.length * 10 + proto.consts.length * 16));
     const protoKey = proto.protoKey;
     const protoVk = (proto.postPrologueVk ?? 0) >>> 0;
     const jtList = proto.jt || [];
@@ -289,13 +348,14 @@ export function serializeAndEncryptBytecode(mainProto, buildLayout) {
       if (field === 'numParams') w.writeVarUint(proto.numParams);
       else if (field === 'isVararg') w.writeByte(proto.isVararg ? 1 : 0);
       else if (field === 'maxReg') w.writeVarUint(proto.maxReg);
+      else if (field === 'regBase') w.writeVarUint((proto.regBase ?? 1) ^ buildLayout.dispMask);
       else if (field === 'protoKey') w.writeByte(protoKey ^ buildLayout.dispMask);
       else if (field === 'entryVm') w.writeVarUint(proto.entryVmState ^ buildLayout.dispMask);
     }
 
     for (const section of buildLayout.sectionOrder) {
       if (section === 'consts') {
-        const vault = new ByteWriter(Math.max(64, proto.consts.length * 14));
+        const vault = new ByteWriter(Math.max(64, proto.consts.length * 16));
         const leadNoise = rng.int(2, 6);
         for (let z = 0; z < leadNoise; z++) vault.writeByte(rng.int(0, 256));
 
@@ -308,39 +368,11 @@ export function serializeAndEncryptBytecode(mainProto, buildLayout) {
             w.writeByte(c.value ? tags.true : tags.false);
           } else if (c.type === 'num') {
             w.writeByte(tags.num);
-            w.writeFloat64(c.value);
+            f64Scratch.writeDoubleLE(c.value, 0);
+            writeVaultEntry(vault, w, f64Scratch, true, ci, protoKey, protoVk);
           } else if (c.type === 'str') {
             w.writeByte(tags.str);
-
-            const padBefore = rng.int(1, 5);
-            for (let z = 0; z < padBefore; z++) vault.writeByte(rng.int(0, 256));
-
-            const off = vault.len;
-            const len = c.bytes.length;
-            const salt = rng.int(1000, 0xfffff);
-
-            const baseSeed =
-              (buildLayout.strKey + protoKey * strCipher.pkMul + ci * buildLayout.strIdxStep) %
-              536870912;
-            let k = ((baseSeed ^ protoVk ^ salt) & 0x1fffffff) >>> 0;
-            if (k === 0) k = strCipher.fallback;
-            let prev = (salt ^ protoKey ^ (protoVk & 0xff)) & 0xff;
-
-            vault.ensure(len + 4);
-            for (let j = 0; j < len; j++) {
-              k = stepStreamCipher(k, strCipher);
-              const ks = ((k & 0xff) ^ ((k >>> strCipher.keyShift) & 0xff) ^ prev) & 0xff;
-              const enc = strSbox[c.bytes[j]] ^ ks;
-              vault.buf[vault.len++] = enc;
-              prev = enc;
-            }
-
-            const padAfter = rng.int(1, 4);
-            for (let z = 0; z < padAfter; z++) vault.writeByte(rng.int(0, 256));
-
-            w.writeVarUint(off);
-            w.writeVarUint(len);
-            w.writeVarUint(salt);
+            writeVaultEntry(vault, w, c.bytes, false, ci, protoKey, protoVk);
           }
         }
 
@@ -382,7 +414,7 @@ export function serializeAndEncryptBytecode(mainProto, buildLayout) {
           colsFlat[base + bank.colPerm[3]] = phys[2];
         }
 
-        // Pass 1.5: Wrap eligible instructions with dual-key UNPACK_INST (packs 8-bit rawOpId)
+        // Pass 1.5: Wrap eligible instructions with dual-key UNPACK_INST
         for (let idx = 0; idx < codeLen; idx++) {
           const inst = proto.code[idx];
           if (!inst.canUnpack) continue;
@@ -430,6 +462,19 @@ export function serializeAndEncryptBytecode(mainProto, buildLayout) {
           colsFlat[base + bank.colPerm[1]] = phys[0];
           colsFlat[base + bank.colPerm[2]] = phys[1];
           colsFlat[base + bank.colPerm[3]] = phys[2];
+        }
+
+        // Pass 1.75: Per-block dynamic fetch masking (vk2-driven deltas + per-bank sign/lane permutation)
+        for (let idx = 0; idx < codeLen; idx++) {
+          const inst = proto.code[idx];
+          const bank = vmBanks[inst.vmIdx ?? 0];
+          const d = computeFetchDeltas(inst.blockVk2 ?? 0, fetchCfg);
+          const base = idx * 4;
+
+          colsFlat[base + bank.colPerm[0]] += bank.fetchSign[0] * d[0];
+          colsFlat[base + bank.colPerm[1]] += bank.fetchSign[1] * d[bank.fetchDeltaPerm[0]];
+          colsFlat[base + bank.colPerm[2]] += bank.fetchSign[2] * d[bank.fetchDeltaPerm[1]];
+          colsFlat[base + bank.colPerm[3]] += bank.fetchSign[3] * d[bank.fetchDeltaPerm[2]];
         }
 
         // Pass 2: Per-block self-modifying encryption with randomized shifts & signs
@@ -515,6 +560,7 @@ export function serializeAndEncryptBytecode(mainProto, buildLayout) {
   buildLayout.storedVKey2 = (buildLayout.vKey2 ^ (finalKeyWord2 & 0x1fffffff)) >>> 0;
   buildLayout.storedStrSboxSeed = (strSboxSeed ^ finalKeyWord2) >>> 0;
 
+  // Dynamic Fisher-Yates S-Box
   const sbox = new Uint8Array(256);
   for (let i = 0; i < 256; i++) sbox[i] = i;
   let s = buildLayout.sboxSeed;
@@ -526,29 +572,23 @@ export function serializeAndEncryptBytecode(mainProto, buildLayout) {
     sbox[j] = tmp;
   }
 
-  const rc4S = new Uint8Array(256);
-  for (let i = 0; i < 256; i++) rc4S[i] = i;
-  let rj = 0;
-  const rc4Key = buildLayout.rc4Key;
-  for (let i = 0; i < 256; i++) {
-    rj = (rj + rc4S[i] + rc4Key[i % rc4Key.length]) & 0xff;
-    const tmp = rc4S[i];
-    rc4S[i] = rc4S[rj];
-    rc4S[rj] = tmp;
-  }
+  // Custom 4-Lane ARX-SBox + CBC Stream Cipher (replaces standard RC4)
+  let oa = outerCipher.seeds[0] >>> 0;
+  let ob = outerCipher.seeds[1] >>> 0;
+  let oc = outerCipher.seeds[2] >>> 0;
+  let od = outerCipher.seeds[3] >>> 0;
+  const { mul: oMul, add: oAdd, rot1: oRot1, rot2: oRot2, shiftK: oShiftK } = outerCipher;
 
-  let ri = 0;
-  rj = 0;
   let prev = buildLayout.iv;
   for (let i = 0; i < bytes.length; i++) {
-    ri = (ri + 1) & 0xff;
-    rj = (rj + rc4S[ri]) & 0xff;
-    const tmp = rc4S[ri];
-    rc4S[ri] = rc4S[rj];
-    rc4S[rj] = tmp;
-    const rk = rc4S[(rc4S[ri] + rc4S[rj]) & 0xff];
+    oa = (oa + ob) % 4294967296;
+    od = rotl32((od ^ oa) >>> 0, oRot1);
+    oc = (oc + od) % 4294967296;
+    ob = rotl32((ob ^ oc) >>> 0, oRot2);
+    oa = (((((oa ^ ob) >>> 0) * oMul) % 4294967296) + oAdd) % 4294967296;
+    const rk = (oa ^ (oc >>> oShiftK) ^ od) & 255;
 
-    const k2 = (i * buildLayout.stepMul) & 0xff;
+    const k2 = (i * buildLayout.stepMul) & 255;
     const keyByte = rk ^ buildLayout.xorKey ^ prev ^ k2;
     const cipherByte = sbox[bytes[i]] ^ keyByte;
     bytes[i] = cipherByte;
