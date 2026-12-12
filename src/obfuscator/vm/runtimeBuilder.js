@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import { encodeBase85 } from './serializer.js';
 
-const DEFAULT_WATERMARK = '-- This file was protected using Janangkan Obfuscator v2.7';
+const DEFAULT_WATERMARK = '';
 const DEFAULT_ERROR_TAG = 'LSH';
 
 const C_CLOSURE_SIG = ((91 * 65536 + 67 * 256 + 93) ^ (3 << 24)) >>> 0;
@@ -65,10 +65,6 @@ function shuffleArray(arr, rng) {
   return copy;
 }
 
-/**
- * Pure A-Z / a-z identifier generator (1-letter first for compactness, then 2-letter),
- * skipping any outer upvalue names in forbiddenSet.
- */
 function createAlphaPool(rng, forbiddenSet = null) {
   const ones = shuffleArray(
     forbiddenSet ? ALPHA_ONE.filter((n) => !forbiddenSet.has(n)) : ALPHA_ONE,
@@ -101,10 +97,6 @@ function createAlphaPool(rng, forbiddenSet = null) {
   };
 }
 
-/**
- * Emits Luau statements matching opcodes.js stepStreamCipher(k, cfg) bit-for-bit,
- * using runtime-derived modulus/mask locals so zero magic powers-of-two appear.
- */
 function emitStreamStepLua(kVar, cfg, bxor, band, lshift, rshift, cM29, cMask29) {
   if (cfg.mode === 0) {
     return `${kVar}=(${kVar}*${cfg.mul}+${cfg.add})%${cM29};${kVar}=${bxor}(${kVar},${rshift}(${kVar},${cfg.sh1}));${kVar}=${band}(${bxor}(${kVar},${lshift}(${kVar},${cfg.sh2})),${cMask29});`;
@@ -115,10 +107,6 @@ function emitStreamStepLua(kVar, cfg, bxor, band, lshift, rshift, cM29, cMask29)
   return `${kVar}=(${kVar}+${cfg.add})%${cM29};${kVar}=${bxor}(${kVar},${rshift}(${kVar},${cfg.sh1}));${kVar}=(${kVar}*${cfg.mul})%${cM29};${kVar}=${band}(${bxor}(${kVar},${lshift}(${kVar},${cfg.sh2})),${cMask29});`;
 }
 
-/**
- * Lexer-aware semicolon stripper: removes unnecessary ';' outside string literals
- * while preserving ';' before '(' and inserting minimal spaces between adjacent word tokens.
- */
 function stripSemicolons(code) {
   const out = [];
   const len = code.length;
@@ -175,10 +163,6 @@ function stripSemicolons(code) {
   return out.join('');
 }
 
-/**
- * Encrypts the API/global/string manifest using 256-byte RC4 KSA + PRGA + additive CBC
- * keyed by (apiSeed + payloadFingerprintHash) % 2^32, then Base85-encodes & splits it into 2 chunks.
- */
 function buildPayloadCoupledManifest(entries, b85Alpha, mHash, rng) {
   const apiSeed = rng.int(100000, 0x7fffffff);
   const apiMul = 4 * rng.int(25000, 240000) + 1;
@@ -212,7 +196,6 @@ function buildPayloadCoupledManifest(entries, b85Alpha, mHash, rng) {
     }
   }
 
-  // Derive 16-byte KSA key coupled with the scattered payload fingerprint
   let st = ((apiSeed + mHash) % 4294967296) >>> 0;
   const mKey = new Array(16);
   for (let i = 0; i < 16; i++) {
@@ -270,7 +253,6 @@ export function buildLuauVmWrapper(encryptedRaw, buildLayout, options = {}) {
   const b85Alpha = buildLayout.b85Alpha;
   const signedSub = (n) => (n >= 0 ? `-${n}` : `+${-n}`);
 
-  // Slice encrypted bytecode into Base85 chunks (scattered across CFF states, zero top-level table)
   const rawBuf = Buffer.from(encryptedRaw, 'latin1');
   const rawLen = rawBuf.length;
   const sliceCount = rawLen < 16 ? 1 : Math.min(12, Math.max(2, Math.ceil(rawLen / 16384)));
@@ -284,7 +266,6 @@ export function buildLuauVmWrapper(encryptedRaw, buildLayout, options = {}) {
     });
   }
 
-  // Exact 53-bit fingerprint of all payload Base85 chunks (couples manifest key to payload integrity)
   const mHashSeed = rng.int(100000, 0x7fffffff);
   const mHashMul = 2 * rng.int(32768, 262140) + 1;
   let mHash = mHashSeed >>> 0;
@@ -445,13 +426,11 @@ export function buildLuauVmWrapper(encryptedRaw, buildLayout, options = {}) {
 
   const apiMeta = buildPayloadCoupledManifest(manifestSpecs, b85Alpha, mHash, rng);
 
-  // Runtime-derived magic constants (hides 85, 7225, 614125, 52200625, 256, 65536, 536870912, 4294967296)
   const seedA = rng.int(120000, 890000);
   const seedB = rng.int(120000, 890000);
   const delta85 = seedA - 85;
   const delta256 = seedB - 256;
 
-  // Pure A-Z a-z outer IIFE locals (total ~103 locals, well under Luau's 200-local cap)
   const op = createAlphaPool(rng);
   const P = { kA: op(), kB: op() };
   const M = {
@@ -485,7 +464,6 @@ export function buildLuauVmWrapper(encryptedRaw, buildLayout, options = {}) {
     p1: op(), p2: op(), p3: op(),
   };
 
-  // Mode IDs for unified Core Dispatcher (merges readProto + decStr + errHandler + 2 decoys)
   const modeIds = [];
   while (modeIds.length < 5) {
     const cand = rng.int(13, 241);
@@ -496,7 +474,6 @@ export function buildLuauVmWrapper(encryptedRaw, buildLayout, options = {}) {
   const sigMask = rng.int(0x100000, 0x7fffffff);
   const sigEnc = (C_CLOSURE_SIG ^ sigMask) >>> 0;
 
-  // 1) Unified Core Dispatcher (merges Bytecode Deserializer + Lazy String Vault + Error Masking + Decoys)
   const coreDispatcherLua = (() => {
     const used = new Set([
       M.c255, M.cM29, M.cMask29, M.cM32,
@@ -508,7 +485,6 @@ export function buildLuauVmWrapper(encryptedRaw, buildLayout, options = {}) {
     const p = createAlphaPool(rng, used);
     const md = p(), x1 = p(), x2 = p(), x3 = p(), x4 = p(), x5 = p(), x6 = p(), x7 = p(), x8 = p();
 
-    // Branch A: Bytecode Deserializer (M_READ)
     const readBranch = (() => {
       const rp = createAlphaPool(rng, new Set([...used, md, x1, x2]));
       const pos = rp(), rV = rp(), sg = rp(), vr = rp(), vm = rp(), vb = rp();
@@ -556,7 +532,6 @@ export function buildLuauVmWrapper(encryptedRaw, buildLayout, options = {}) {
       return `local ${pos}=0;${rVFn}local ${out}=${U.tcreate}(${buildLayout.protoSlotCap});local ${pk}=0;local ${kT},${sb},${sO},${sL},${sS},${jt},${c0},${c1},${c2},${c3},${uv},${pr},${n},${i},${tg},${ro},${ch},${uN},${j},${bLn},${bl},${u0};${headerPart}${sectionPart}${foldPart}return ${out};`;
     })();
 
-    // Branch B: Lazy String Vault Decoder (M_STR)
     const strBranch = (() => {
       const sp = createAlphaPool(rng, new Set([...used, md, x1, x2, x3, x4, x5, x6, x7, x8]));
       const off = sp(), ln = sp(), slt = sp(), k = sp(), prv = sp(), res = sp(), tmp = sp(), j = sp(), enc = sp(), ks = sp();
@@ -593,10 +568,8 @@ export function buildLuauVmWrapper(encryptedRaw, buildLayout, options = {}) {
       ].join('');
     })();
 
-    // Branch C: Error Masking (M_ERR)
     const errBranch = `if ${U.type}(${x1})==${U.type}("")then ${x1}=${U.sgsub}(${x1},${U.sErrPat},${U.sErrTag});end;${U.error}(${x1},0);`;
 
-    // Decoy Branches D & E (realistic buffer/key operations inside same dispatcher)
     const dp = createAlphaPool(rng, new Set([...used, md, x1, x2, x3]));
     const d1 = dp(), d2 = dp(), d3 = dp();
     const dec1Branch = `local ${d1}=${U.bxor}(${x1} or ${rng.int(1000, 65000)},${x2} or ${rng.int(1000, 65000)});for ${d2}=1,8 do ${d1}=${U.dRrot}(${U.dBor}(${U.bxor}(${d1},${d2}*${rng.int(17, 251)}),${U.band}(${d1},${M.c255})),${rng.int(3, 19)});end;return ${d1};`;
@@ -624,7 +597,6 @@ export function buildLuauVmWrapper(encryptedRaw, buildLayout, options = {}) {
     return `function(${md},${x1},${x2},${x3},${x4},${x5},${x6},${x7},${x8})${buildModeTree(0, modeCases.length - 1)}end`;
   })();
 
-  // 2) Private VM Closure Factory (sparse per-bank wire opcodes + realistic decoys + 20 superops)
   const wrapProtoFnLua = (() => {
     const used = new Set([
       M.c255, M.cM29, M.cMask29,
@@ -688,7 +660,6 @@ export function buildLuauVmWrapper(encryptedRaw, buildLayout, options = {}) {
         return [tailPhys[p2[0]], tailPhys[p2[1]], tailPhys[p2[2]]];
       };
 
-      // Realistic decoy VM handlers indistinguishable from live instructions
       if (slot.kind === 'decoy') {
         const decoys = [
           `${L.t1}=${L.R}[${sB}];${L.R}[${sA}]=${L.t1}[${getK(sC)}];`,
@@ -1046,7 +1017,6 @@ export function buildLuauVmWrapper(encryptedRaw, buildLayout, options = {}) {
       }
     }
 
-    // Frequency-weighted Binary Dispatch Tree using sparse wire IDs
     function buildBankDispatchTree(bank) {
       const sortedSlots = [...bank.allSlots].sort((a, b) => a.id - b.id);
       const prefix = new Float64Array(sortedSlots.length + 1);
@@ -1178,7 +1148,6 @@ export function buildLuauVmWrapper(encryptedRaw, buildLayout, options = {}) {
     ].join('');
   })();
 
-  // 3) Full Boot CFF (17 real states + graph-coupled decoy states; zero top-level loader/runner)
   const decoyCffCount = Math.max(6, profile.decoyCffStates ?? 6);
   const totalStates = 18 + decoyCffCount;
   const uniqueStates = [];
@@ -1218,7 +1187,6 @@ export function buildLuauVmWrapper(encryptedRaw, buildLayout, options = {}) {
     .map((sl) => `{${sl.off},"${sl.b85}"}`)
     .join(',');
 
-  // Sub-scope pure A-Z a-z pool for inline CFF state blocks
   const outerUsed = new Set([
     ...Object.values(P),
     ...Object.values(M),
@@ -1227,7 +1195,6 @@ export function buildLuauVmWrapper(encryptedRaw, buildLayout, options = {}) {
   ]);
   const lp = () => createAlphaPool(rng, outerUsed);
 
-  // ST_BUILD_B85: procedural Base85 map (zero 85-char literal, shifted exclusion bounds)
   const buildB85Body = (() => {
     const p = lp();
     const ex = p(), cd = p(), n = p(), c = p(), st = p(), j = p();
@@ -1235,7 +1202,7 @@ export function buildLuauVmWrapper(encryptedRaw, buildLayout, options = {}) {
     const exList = B85_EXCLUDED_CODES.map((v) => `[${v + exOff}]=1`).join(',');
     return [
       `local ${ex}={${exList}};`,
-      `local ${cd},{${n}}={},0;`,
+      `local ${cd},${n}={},0;`,
       `for ${c}=${33 + exOff},${126 + exOff} do if not ${ex}[${c}] then ${cd}[${n}]=${c}-${exOff};${n}=${n}+1;end;end;`,
       `local ${st}=${buildLayout.b85Seed};`,
       `for ${c}=${M.c85}-1,1,-1 do `,
@@ -1249,7 +1216,6 @@ export function buildLuauVmWrapper(encryptedRaw, buildLayout, options = {}) {
     ].join('');
   })();
 
-  // Helper to emit payload staging + fingerprint fold inside ST_STAGE_A & ST_STAGE_B
   function buildStageBody(slicesLit, mPartTarget, mPartLit, nextSt) {
     const p = lp();
     const t = p(), i = p(), s = p(), j = p();
@@ -1265,7 +1231,6 @@ export function buildLuauVmWrapper(encryptedRaw, buildLayout, options = {}) {
     ].join('');
   }
 
-  // ST_MANIFEST_DEC: Base85 decode + payload-coupled 256-byte RC4+CBC decrypt + unpack into private U.*
   const manifestDecBody = (() => {
     const p = lp();
     const bm = p(), mb = p(), ml = p(), sp = p(), ln = p();
@@ -1303,7 +1268,7 @@ export function buildLuauVmWrapper(encryptedRaw, buildLayout, options = {}) {
       `${mb}[${k}]=(${eb}-${rk}-${pv}-(((${k}-1)*${apiMeta.apiStep})%${M.c256}))%${M.c256};`,
       `${pv}=${eb};`,
       `end;`,
-      `local ${ba},{${ix}}={},1;`,
+      `local ${ba},${ix}={},1;`,
       `while ${ix}<=${ml} do `,
       `local ${tp},${sl}=${mb}[${ix}],${mb}[${ix}+1];${ix}=${ix}+2;`,
       `local ${l1}=${mb}[${ix}];${ix}=${ix}+1;`,
@@ -1324,7 +1289,6 @@ export function buildLuauVmWrapper(encryptedRaw, buildLayout, options = {}) {
     ].join('');
   })();
 
-  // Inline Base85 -> buffer decoder loop (zero standalone helper function!)
   function buildInlineDecodeSlices(startIdx, endIdx) {
     const p = lp();
     const k = p(), it = p(), dOff = p(), dStr = p(), sp = p(), ln = p();
@@ -1437,7 +1401,6 @@ export function buildLuauVmWrapper(encryptedRaw, buildLayout, options = {}) {
     { id: ST_RUN, body: runStateBody },
   ];
 
-  // Graph-coupled decoy states (including fake Base85 staging states indistinguishable from real ones)
   const realTargets = [ST_DESERIALIZE, ST_FINAL_KEYS, ST_STR_SBOX, ST_ARX_FIN, ST_CLEANUP, ST_STAGE_B];
   const decoyCffCases = DECOY_STATES.map((stId, idx) => {
     const altA = DECOY_STATES[(idx + 1) % DECOY_STATES.length];
@@ -1503,7 +1466,7 @@ export function buildLuauVmWrapper(encryptedRaw, buildLayout, options = {}) {
     `local ${M.cM32}=${M.c65k}*${M.c65k};`,
     `local ${M.cM29}=${M.cM32}/8;`,
     `local ${M.cMask29}=${M.cM29}-1;`,
-    `local ${B.bSb},${B.bSc}=("").byte,("").char;`,
+    `local ${B.bSb}="";local ${B.bSc}=${B.bSb}.char;${B.bSb}=${B.bSb}.byte;`,
     `local ${U.bxor},${U.band},${U.rshift},${U.lshift},${U.lrotate},${U.bcreate},${U.breadu8},${U.bwriteu8},${U.bwriteu32},${U.breadf64},${U.bfill},${U.bcopy},${U.blen},${U.breadstr};`,
     `local ${U.tunpack},${U.tpack},${U.tcreate},${U.tclear},${U.mfloor},${U.schar},${U.sbyte},${U.sgsub},${U.tonum},${U.tostr},${U.type},${U.getmt},${U.next},${U.pcall},${U.error},${U.dbgInfo};`,
     `local ${U.gGame},${U.gWs},${U.gInst},${U.gV3},${U.gCf},${U.gC3},${U.gU2},${U.gTi},${U.gEnum},${U.gTask},${U.gMath},${U.gStr},${U.gBit32},${U.gTbl};`,
