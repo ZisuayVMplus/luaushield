@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import { encodeBase85 } from './serializer.js';
 
-const DEFAULT_WATERMARK = '--// Protected by Janangkan';
+const DEFAULT_WATERMARK = '--// Protected by Janangkan v3.0';
 const DEFAULT_ERROR_TAG = 'LSH';
 
 const C_CLOSURE_SIG = ((91 * 65536 + 67 * 256 + 93) ^ (3 << 24)) >>> 0;
