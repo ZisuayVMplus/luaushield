@@ -1,59 +1,91 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="en" data-theme="dark">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>LuauShield — Roblox Luau Obfuscator</title>
+  <title>Janangkan — Luau Virtualization Engine</title>
+  <script>
+    (() => {
+      try {
+        const saved = localStorage.getItem('janangkan-theme');
+        const prefersDark = window.matchMedia('(prefers-color-scheme: dark)').matches;
+        document.documentElement.dataset.theme = saved || (prefersDark ? 'dark' : 'light');
+      } catch {}
+    })();
+  </script>
   <link rel="stylesheet" href="/styles.css" />
 </head>
 <body>
   <div class="app-shell">
     <header class="topbar">
       <div class="brand">
-        <div class="brand-icon">L</div>
-        <div>
-          <h1>LuauShield</h1>
-          <p class="subtitle">AST-based Roblox Luau Obfuscator</p>
+        <div class="brand-mark" aria-hidden="true">J</div>
+        <div class="brand-meta">
+          <h1>Janangkan</h1>
+          <span class="brand-sub">Luau VM Obfuscator</span>
         </div>
       </div>
 
-      <div class="top-actions">
-        <select id="exampleSelect" class="select-input" aria-label="Load sample script">
-          <option value="">Load Roblox Sample...</option>
-          <option value="players">1. Players LocalPlayer Info</option>
-          <option value="remote">2. RemoteEvent + Types + :: Cast</option>
-          <option value="inventory">3. Inventory Loop + Compound Ops</option>
-          <option value="interp">4. String Interpolation + Module OOP</option>
-        </select>
+      <div class="topbar-right">
+        <span class="protection-pill" title="All protection layers enabled">
+          <span class="dot"></span> Full Protection
+        </span>
 
-        <label class="btn btn-secondary" for="fileInput">
-          Upload File (.lua / .luau)
-        </label>
-        <input id="fileInput" type="file" accept=".lua,.luau,.txt" hidden />
-
-        <button id="obfBtn" class="btn btn-primary" type="button">
-          <span class="btn-label">Obf</span>
+        <button id="openApiKeyBtn" class="btn btn-outline" type="button">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3m-3.5 3.5L19 4"/>
+          </svg>
+          <span>Get API Key</span>
         </button>
 
-        <button id="downloadBtn" class="btn btn-success" type="button" disabled>
-          Download
-        </button>
-
-        <button id="copyBtn" class="btn btn-secondary" type="button" disabled>
-          Copy
+        <button id="themeToggle" class="btn btn-icon" type="button" aria-label="Toggle light and dark theme" title="Switch Theme">
+          <svg class="icon-sun" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="4"/>
+            <path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/>
+          </svg>
+          <svg class="icon-moon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/>
+          </svg>
         </button>
       </div>
     </header>
 
-    <section class="options-bar" aria-label="Obfuscation options">
-      <label class="toggle"><input type="checkbox" id="optRename" checked /> Rename Locals</label>
-      <label class="toggle"><input type="checkbox" id="optStrings" checked /> Encode Strings</label>
-      <label class="toggle"><input type="checkbox" id="optHideConsts" checked /> Hide Constants &amp; APIs</label>
-      <label class="toggle"><input type="checkbox" id="optNumbers" checked /> Encode Numbers</label>
-      <label class="toggle"><input type="checkbox" id="optCff" checked /> Control Flow Flattening</label>
-      <label class="toggle"><input type="checkbox" id="optOpaque" checked /> Opaque Predicates</label>
-      <label class="toggle"><input type="checkbox" id="optTamper" checked /> Anti-Tamper</label>
-      <label class="toggle"><input type="checkbox" id="optMinify" checked /> Minify Output</label>
+    <section class="actionbar" aria-label="Workspace actions">
+      <div class="action-group">
+        <select id="exampleSelect" class="select-input" aria-label="Load sample script">
+          <option value="">Load Sample...</option>
+          <option value="players">01 / LocalPlayer Info</option>
+          <option value="remote">02 / RemoteEvent + Types</option>
+          <option value="inventory">03 / Inventory Loop</option>
+          <option value="interp">04 / Interpolation + OOP</option>
+        </select>
+
+        <label class="btn btn-ghost" for="fileInput">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+            <polyline points="17 8 12 3 7 8"/>
+            <line x1="12" y1="3" x2="12" y2="15"/>
+          </svg>
+          <span>Upload</span>
+        </label>
+        <input id="fileInput" type="file" accept=".lua,.luau,.txt" hidden />
+
+        <button id="clearBtn" class="btn btn-ghost" type="button">Clear</button>
+      </div>
+
+      <div class="action-group">
+        <button id="obfBtn" class="btn btn-primary" type="button">
+          <span class="btn-label">Obfuscate</span>
+        </button>
+
+        <button id="copyBtn" class="btn btn-outline" type="button" disabled>
+          Copy
+        </button>
+
+        <button id="downloadBtn" class="btn btn-outline" type="button" disabled>
+          Download
+        </button>
+      </div>
     </section>
 
     <div id="alertBox" class="alert hidden" role="alert"></div>
@@ -61,31 +93,79 @@
     <main class="workspace">
       <section class="pane" id="dropZone">
         <div class="pane-header">
-          <span class="pane-title">Input Luau Source</span>
-          <span id="fileBadge" class="badge">Drag &amp; drop .lua/.luau or paste below</span>
+          <span class="pane-title">INPUT</span>
+          <span id="fileBadge" class="badge">Drop .lua / .luau or paste source</span>
         </div>
         <textarea
           id="inputCode"
           class="code-editor"
           spellcheck="false"
-          placeholder="-- Paste your Roblox Luau script here or drop a .luau file..."
+          placeholder="-- Paste Luau script here or drag & drop a .luau file..."
         ></textarea>
       </section>
 
       <section class="pane">
         <div class="pane-header">
-          <span class="pane-title">Obfuscated Output</span>
-          <span id="statsBadge" class="badge">Ready</span>
+          <span class="pane-title">OUTPUT</span>
+          <span id="statsBadge" class="badge">Idle</span>
         </div>
         <textarea
           id="outputCode"
           class="code-editor"
           spellcheck="false"
           readonly
-          placeholder="-- Obfuscated Luau output will appear here..."
+          placeholder="-- Protected output will appear here..."
         ></textarea>
       </section>
     </main>
+  </div>
+
+  <!-- API Key Modal -->
+  <div id="apiModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="apiModalTitle">
+    <div class="modal">
+      <div class="modal-header">
+        <div>
+          <h2 id="apiModalTitle">External API Access</h2>
+          <p class="modal-sub">Obfuscate Luau scripts remotely via <code>POST /v1/obfuscate</code></p>
+        </div>
+        <button id="closeApiModal" class="btn btn-icon" type="button" aria-label="Close modal">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <line x1="18" y1="6" x2="6" y2="18"/>
+            <line x1="6" y1="6" x2="18" y2="18"/>
+          </svg>
+        </button>
+      </div>
+
+      <div class="modal-body">
+        <div class="field-label-row">
+          <label for="apiKeyInput" class="field-label">YOUR API KEY</label>
+          <span id="apiKeyMeta" class="field-meta">30 req/min • Max 512 KB</span>
+        </div>
+
+        <div class="key-row">
+          <input id="apiKeyInput" class="key-input" type="text" readonly placeholder="Generating key..." />
+          <button id="copyApiKeyBtn" class="btn btn-primary" type="button" disabled>Copy</button>
+          <button id="regenApiKeyBtn" class="btn btn-outline" type="button">Regenerate</button>
+        </div>
+
+        <div class="snippet-section">
+          <div class="snippet-header">
+            <div class="tabs" id="codeTabs" role="tablist">
+              <button class="tab active" type="button" data-lang="curl" role="tab" aria-selected="true">cURL</button>
+              <button class="tab" type="button" data-lang="js" role="tab" aria-selected="false">JavaScript</button>
+              <button class="tab" type="button" data-lang="python" role="tab" aria-selected="false">Python</button>
+              <button class="tab" type="button" data-lang="luau" role="tab" aria-selected="false">Roblox Luau</button>
+            </div>
+            <button id="copySnippetBtn" class="btn btn-ghost btn-sm" type="button">Copy Code</button>
+          </div>
+          <pre id="apiCodeSnippet" class="code-snippet"></pre>
+        </div>
+
+        <p class="modal-hint">
+          Add <code>?raw=1</code> to the endpoint URL to receive plain Luau text directly instead of JSON.
+        </p>
+      </div>
+    </div>
   </div>
 
   <script src="/app.js" type="module"></script>
