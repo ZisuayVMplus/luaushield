@@ -23,6 +23,24 @@ export const BUILTIN_GLOBAL_OPS = Object.freeze({
   table: 'LOAD_TBL',
 });
 
+// Standard Roblox/Luau globals captured directly as locals (enables 100% Luau SafeEnv without getfenv)
+export const STANDARD_GLOBALS = Object.freeze([
+  'game', 'workspace', 'Instance', 'Vector3', 'Vector2', 'CFrame', 'Color3',
+  'UDim2', 'UDim', 'TweenInfo', 'Enum', 'DateTime', 'BrickColor', 'Random',
+  'NumberRange', 'NumberSequence', 'ColorSequence', 'Rect', 'Ray', 'Font',
+  'task', 'math', 'string', 'bit32', 'table', 'buffer', 'coroutine', 'os',
+  'utf8', 'print', 'warn', 'pairs', 'ipairs', 'typeof', 'tick', 'time',
+  'select', 'rawget', 'rawset', 'rawequal', 'assert', 'tonumber', 'tostring',
+  'type', 'next', 'error', 'getmetatable', 'setmetatable', 'unpack',
+  'loadstring', 'script', '_G', 'shared', 'wait', 'spawn', 'delay',
+]);
+
+export const STANDARD_GLOBAL_SET = new Set([
+  ...STANDARD_GLOBALS,
+  'pcall',
+  'xpcall',
+]);
+
 export const SUPER_OP_NAMES = Object.freeze([
   'FUSE_LOADK2',
   'FUSE_MOVE2',
@@ -457,9 +475,14 @@ function buildVmBank(bankIndex, stateId, profile, polySet) {
   }
 
   const colPerm = shuffleArray([0, 1, 2, 3]);
-  const opMul = 2 * crypto.randomInt(67, 240) + 1;
-  const opOff = crypto.randomInt(1200, 9800);
 
+  // Independent per-bank fetch masking shifts, signs & lane permutation
+  const fetchCfg = {
+    shOp: crypto.randomInt(5, 14),
+    sh0: crypto.randomInt(0, 7),
+    sh1: crypto.randomInt(7, 15),
+    sh2: crypto.randomInt(15, 22),
+  };
   const fetchSign = [
     crypto.randomInt(0, 2) === 0 ? 1 : -1,
     crypto.randomInt(0, 2) === 0 ? 1 : -1,
@@ -468,12 +491,19 @@ function buildVmBank(bankIndex, stateId, profile, polySet) {
   ];
   const fetchDeltaPerm = shuffleArray([1, 2, 3]);
 
+  // Independent per-bank stream cipher, bit-shifts, signs & tail-shift offset
   const blkCipher = createStreamCipherConfig();
   const blkShifts = [
     crypto.randomInt(0, 4),
     crypto.randomInt(6, 10),
     crypto.randomInt(12, 16),
     crypto.randomInt(18, 22),
+  ];
+  const blkTailShifts = [
+    crypto.randomInt(2, 6),
+    crypto.randomInt(8, 12),
+    crypto.randomInt(14, 18),
+    crypto.randomInt(19, 22),
   ];
   const blkSigns = [
     crypto.randomInt(0, 2) === 0 ? 1 : -1,
@@ -482,24 +512,32 @@ function buildVmBank(bankIndex, stateId, profile, polySet) {
     crypto.randomInt(0, 2) === 0 ? 1 : -1,
   ];
 
-  const unpackMaskA = crypto.randomInt(0x100000, 0x0fffffff);
+  // Independent per-bank UNPACK_INST masks (full 32-bit uA packs non-linear 16-bit wireId + 16-bit P0)
+  const unpackMaskA = crypto.randomInt(0x1000000, 0x7fffffff);
   const unpackMaskB = crypto.randomInt(0x1000, 0xfffff);
   const unpackMaskC = crypto.randomInt(0x1000, 0xfffff);
   const unpackBias = crypto.randomInt(131, 509);
   const unpackShiftB = crypto.randomInt(2, 7);
   const unpackShiftC = crypto.randomInt(7, 10);
 
+  // Per-bank additive/XOR obfuscation masks for shared key schedule constants (eliminates identical literals across banks)
+  const kSplit = {
+    vk1AddSplit: crypto.randomInt(0x1000, 0x00ffffff),
+    vk2AddSplit: crypto.randomInt(0x1000, 0x00ffffff),
+    jtMaskXor: crypto.randomInt(0x10000, 0x1fffffff),
+  };
+
   return {
     bankIndex,
     stateId,
     colPerm,
-    opMul,
-    opOff,
+    fetchCfg,
     fetchSign,
     fetchDeltaPerm,
     mbaMode: bankIndex % 3,
     blkCipher,
     blkShifts,
+    blkTailShifts,
     blkSigns,
     unpackMaskA,
     unpackMaskB,
@@ -507,6 +545,7 @@ function buildVmBank(bankIndex, stateId, profile, polySet) {
     unpackBias,
     unpackShiftB,
     unpackShiftC,
+    kSplit,
     allSlots,
     opAliases,
     decoySlots,
@@ -554,13 +593,6 @@ export function createBuildLayout(rawDensity = 'max') {
     rot1: crypto.randomInt(3, 15),
     rot2: crypto.randomInt(15, 27),
     shiftK: crypto.randomInt(8, 22),
-  };
-
-  const fetchCfg = {
-    shOp: crypto.randomInt(5, 14),
-    sh0: crypto.randomInt(0, 7),
-    sh1: crypto.randomInt(7, 15),
-    sh2: crypto.randomInt(15, 22),
   };
 
   const tagPool = shuffleArray(Array.from({ length: 230 }, (_, i) => i + 15));
@@ -653,8 +685,8 @@ export function createBuildLayout(rawDensity = 'max') {
     b85Inc,
     b85Alpha,
     outerCipher,
-    fetchCfg,
     vmBanks,
+    needsDynamicEnv: false,
     allSlots: vmBanks[0].allSlots,
     opAliases: vmBanks[0].opAliases,
     decoySlots: vmBanks[0].decoySlots,
@@ -717,6 +749,10 @@ export function createBuildLayout(rawDensity = 'max') {
   };
 }
 
+/**
+ * Assigns non-linear, strictly increasing 16-bit wire IDs (zero arithmetic stride/base!)
+ * with frequency-weighted hot/cold tiering.
+ */
 export function finalizeOpcodeLayout(buildLayout, mainProto) {
   const { vmBanks } = buildLayout;
 
@@ -736,9 +772,13 @@ export function finalizeOpcodeLayout(buildLayout, mainProto) {
     const hotAtLow = crypto.randomInt(0, 2) === 0;
     const ordered = hotAtLow ? [...hotTier, ...coldTier] : [...coldTier, ...hotTier];
 
+    // Strictly increasing non-linear 16-bit wire IDs (fits cleanly < 65535)
+    let wireCursor = crypto.randomInt(600, 2400);
+    const maxStep = Math.max(24, Math.floor((62000 - wireCursor) / Math.max(1, ordered.length)));
     ordered.forEach((slot, idx) => {
       slot.id = idx;
-      slot.wireId = idx * bank.opMul + bank.opOff;
+      slot.wireId = wireCursor;
+      wireCursor += crypto.randomInt(13, Math.min(220, maxStep));
     });
 
     if (hotTier.length > 0 && coldTier.length > 0) {
@@ -746,7 +786,7 @@ export function finalizeOpcodeLayout(buildLayout, mainProto) {
       bank.hotSplit = {
         hotAtLow,
         pivot,
-        pivotWire: pivot * bank.opMul + bank.opOff,
+        pivotWire: ordered[pivot].wireId,
       };
     } else {
       bank.hotSplit = null;
