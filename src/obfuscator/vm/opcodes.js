@@ -468,7 +468,6 @@ function buildVmBank(bankIndex, stateId, profile, polySet) {
   ];
   const fetchDeltaPerm = shuffleArray([1, 2, 3]);
 
-  // Independent per-bank stream cipher, bit-shifts, signs, unpack masks & MBA mode
   const blkCipher = createStreamCipherConfig();
   const blkShifts = [
     crypto.randomInt(0, 4),
