@@ -148,7 +148,7 @@ class ByteWriter {
 
 /**
  * Computes full ARX integrity hash + intermediate checkpoints for data-dependent CFF transitions.
- * Includes 14-function C-closure probe (no debug=nil bypass) + behavioral pcall(error, tbl, 0) verification.
+ * Includes 27-function multi-flag ("slaf") C-closure probe + 4 behavioral traps.
  */
 function computeArxIntegrityHash(bytes, buildLayout, rng) {
   const {
@@ -189,21 +189,26 @@ function computeArxIntegrityHash(bytes, buildLayout, rng) {
     h = arxFallback >>> 0;
   }
 
+  // Dynamically masks "slaf" (115, 108, 97, 102) from 4 bytes of ARX state
   const charProbe = rng.int(65, 120);
-  buildLayout.arxSMask = (h & 0xff) ^ 115;
+  buildLayout.arxFlagMasks = [
+    (h & 0xff) ^ 115,
+    ((h >>> 8) & 0xff) ^ 108,
+    ((h >>> 16) & 0xff) ^ 97,
+    ((h >>> 24) & 0xff) ^ 102,
+  ];
   buildLayout.charProbe = charProbe;
 
   h = mixWord(h, (hookA ^ hookB) >>> 0);
   h = mixWord(h, charProbe >>> 0);
   buildLayout.arxFinHash = h;
 
-  // 14-function C-closure probe:
-  // bxor, breadu8, sbyte, pcall, error, tunpack, breadstr, getmt,
-  // bwriteu8, breadf64, bcopy, schar, band, dbgInfo
-  for (let i = 0; i < 14; i++) {
+  // 27-function full C-API probe (bit32.*, buffer.*, table.*, string.char/byte, pcall, error, getmt, debug.info)
+  for (let i = 0; i < 27; i++) {
     h = mixWord(h, C_CLOSURE_SIG);
   }
 
+  // Behavioral invariant token (pcall/error sentinel + bit32 trap + buffer OOB trap + stack frame trap)
   const behavToken = rng.int(0x100000, 0x7fffffff);
   buildLayout.behavToken = behavToken;
   h = mixWord(h, behavToken >>> 0);
@@ -223,7 +228,6 @@ export function serializeAndEncryptBytecode(mainProto, buildLayout) {
     strCipher,
     blobCipher,
     outerCipher,
-    fetchCfg,
   } = buildLayout;
 
   const jtMask = rng.int(0x100000, 0x3fffffff);
@@ -239,6 +243,7 @@ export function serializeAndEncryptBytecode(mainProto, buildLayout) {
   const pTagM2 = 2 * rng.int(100, 500) + 1;
   const pTagM3 = 2 * rng.int(7, 61) + 1;
   const pTagM4 = 2 * rng.int(11, 97) + 1;
+  const pTagStepMul = 2 * rng.int(16384, 262140) + 1;
 
   buildLayout.jtMask = jtMask;
   buildLayout.jtStep = jtStep;
@@ -251,6 +256,7 @@ export function serializeAndEncryptBytecode(mainProto, buildLayout) {
   buildLayout.pTagM2 = pTagM2;
   buildLayout.pTagM3 = pTagM3;
   buildLayout.pTagM4 = pTagM4;
+  buildLayout.pTagStepMul = pTagStepMul;
 
   const strSboxSeed = rng.int(0x100000, 0x7fffffff);
   const strSbox = new Uint8Array(256);
@@ -285,7 +291,11 @@ export function serializeAndEncryptBytecode(mainProto, buildLayout) {
     }
   }
 
-  function writeVaultEntry(vault, w, rawBytes, isNum, ci, protoKey, protoVk) {
+  /**
+   * Encrypts a string or float64 constant into Vault with 4-mode scrambling & oneShot flag.
+   * packedLen = len * 16 + mode * 4 + (oneShot ? 2 : 0) + (isNum ? 1 : 0).
+   */
+  function encodeVaultEntry(vault, rawBytes, isNum, oneShot, ci, protoKey, protoVk) {
     const padBefore = rng.int(1, 5);
     for (let z = 0; z < padBefore; z++) vault.writeByte(rng.int(0, 256));
 
@@ -320,10 +330,8 @@ export function serializeAndEncryptBytecode(mainProto, buildLayout) {
     const padAfter = rng.int(1, 4);
     for (let z = 0; z < padAfter; z++) vault.writeByte(rng.int(0, 256));
 
-    const packedLen = len * 8 + mode * 2 + (isNum ? 1 : 0);
-    w.writeVarUint(off);
-    w.writeVarUint(packedLen);
-    w.writeVarUint(salt);
+    const packedLen = len * 16 + mode * 4 + (oneShot ? 2 : 0) + (isNum ? 1 : 0);
+    return { off, packedLen, salt };
   }
 
   function serializeProtoToBuffer(proto, isRoot) {
@@ -333,7 +341,30 @@ export function serializeAndEncryptBytecode(mainProto, buildLayout) {
     const jtList = proto.jt || [];
     const codeLen = proto.code.length;
 
-    // Precompute encrypted JT words so actual JT content folds into pTag
+    // 1. Precompute encrypted Vault buffer & constant metadata so Vault bytes fold into pTag
+    const vault = new ByteWriter(Math.max(64, proto.consts.length * 16));
+    const leadNoise = rng.int(2, 6);
+    for (let z = 0; z < leadNoise; z++) vault.writeByte(rng.int(0, 256));
+
+    const constRecords = new Array(proto.consts.length);
+    for (let ci = 1; ci <= proto.consts.length; ci++) {
+      const c = proto.consts[ci - 1];
+      if (c.type === 'nil') {
+        constRecords[ci - 1] = { tag: tags.nil };
+      } else if (c.type === 'bool') {
+        constRecords[ci - 1] = { tag: c.value ? tags.true : tags.false };
+      } else if (c.type === 'num') {
+        f64Scratch.writeDoubleLE(c.value, 0);
+        const rec = encodeVaultEntry(vault, f64Scratch, true, true, ci, protoKey, protoVk);
+        constRecords[ci - 1] = { tag: tags.num, ...rec };
+      } else if (c.type === 'str') {
+        const rec = encodeVaultEntry(vault, c.bytes, false, Boolean(c.oneShot), ci, protoKey, protoVk);
+        constRecords[ci - 1] = { tag: tags.str, ...rec };
+      }
+    }
+    const vaultBuf = vault.toBuffer();
+
+    // 2. Precompute encrypted JT words
     const jtWords = new Uint32Array(jtList.length);
     for (let idx = 0; idx < jtList.length; idx++) {
       const entry = jtList[idx];
@@ -344,11 +375,11 @@ export function serializeAndEncryptBytecode(mainProto, buildLayout) {
       jtWords[idx] = (packed ^ mask) >>> 0;
     }
 
-    // Precompute 4-column bytecode matrix so actual instruction content folds into pTag
+    // 3. Precompute 4-column bytecode matrix
     const colsFlat = new Float64Array(codeLen * 4);
     const phys = [0, 0, 0];
 
-    // Pass 1: Write per-bank sparse wire opcode + permuted operands
+    // Pass 1: Non-linear 16-bit wire opcode + permuted operands
     for (let idx = 0; idx < codeLen; idx++) {
       const inst = proto.code[idx];
       const bank = vmBanks[inst.vmIdx ?? 0];
@@ -366,21 +397,21 @@ export function serializeAndEncryptBytecode(mainProto, buildLayout) {
       colsFlat[base + bank.colPerm[3]] = phys[2];
     }
 
-    // Pass 1.5: Wrap eligible instructions with per-bank dual-key UNPACK_INST
+    // Pass 1.5: Wrap eligible instructions with per-bank dual-key UNPACK_INST (packs non-linear 16-bit wireId directly!)
     for (let idx = 0; idx < codeLen; idx++) {
       const inst = proto.code[idx];
       if (!inst.canUnpack) continue;
 
       const bank = vmBanks[inst.vmIdx ?? 0];
       const base = idx * 4;
-      const origRawOp = inst.rawOpId;
+      const origWireOp = colsFlat[base + bank.colPerm[0]];
       const origP0 = colsFlat[base + bank.colPerm[1]];
       const origP1 = colsFlat[base + bank.colPerm[2]];
       const origP2 = colsFlat[base + bank.colPerm[3]];
 
       if (
-        origRawOp < 0 || origRawOp > 255 ||
-        origP0 < -128 || origP0 > 1047000 ||
+        origWireOp < 0 || origWireOp > 65535 ||
+        origP0 < -128 || origP0 > 64500 ||
         origP1 < -128 || origP1 > 1047000 ||
         origP2 < -128 || origP2 > 1047000
       ) {
@@ -389,8 +420,8 @@ export function serializeAndEncryptBytecode(mainProto, buildLayout) {
 
       const combinedVk = (protoVk ^ (inst.blockVk2 ?? 0)) >>> 0;
       const packed0 =
-        (((origRawOp & 0xff) << 20) | ((origP0 + bank.unpackBias) & 0xfffff)) >>> 0;
-      const uA = (packed0 ^ (combinedVk & 0x0fffffff) ^ bank.unpackMaskA) >>> 0;
+        (((origWireOp & 0xffff) << 16) | ((origP0 + bank.unpackBias) & 0xffff)) >>> 0;
+      const uA = (packed0 ^ (combinedVk & 0x1fffffff) ^ bank.unpackMaskA) >>> 0;
       const uB =
         (((origP1 + bank.unpackBias) & 0xfffff) ^
           ((combinedVk >>> bank.unpackShiftB) & 0xfffff) ^
@@ -417,11 +448,11 @@ export function serializeAndEncryptBytecode(mainProto, buildLayout) {
       colsFlat[base + bank.colPerm[3]] = phys[2];
     }
 
-    // Pass 1.75: Per-block dynamic fetch masking
+    // Pass 1.75: Per-bank, per-block dynamic fetch masking
     for (let idx = 0; idx < codeLen; idx++) {
       const inst = proto.code[idx];
       const bank = vmBanks[inst.vmIdx ?? 0];
-      const d = computeFetchDeltas(inst.blockVk2 ?? 0, fetchCfg);
+      const d = computeFetchDeltas(inst.blockVk2 ?? 0, bank.fetchCfg);
       const base = idx * 4;
 
       colsFlat[base + bank.colPerm[0]] += bank.fetchSign[0] * d[0];
@@ -430,7 +461,7 @@ export function serializeAndEncryptBytecode(mainProto, buildLayout) {
       colsFlat[base + bank.colPerm[3]] += bank.fetchSign[3] * d[bank.fetchDeltaPerm[2]];
     }
 
-    // Pass 2: True on-the-fly per-bank block encryption
+    // Pass 2: Full physical-span on-the-fly per-bank block encryption (encrypts BOTH Head & FUSED_TAIL!)
     for (let idx = 0; idx < codeLen; idx++) {
       const inst = proto.code[idx];
       if (inst.opName === 'DECRYPT_BLK' && typeof inst.encryptSeed === 'number') {
@@ -438,8 +469,7 @@ export function serializeAndEncryptBytecode(mainProto, buildLayout) {
         let k = inst.encryptSeed >>> 0;
         const physSpan = inst.encryptPhysSpan ?? inst.b;
         for (let step = 1; step <= physSpan; step++) {
-          const targetInst = proto.code[idx + step];
-          if (!targetInst || targetInst.isFusedTail) continue;
+          if (idx + step >= codeLen) break;
           k = stepStreamCipher(k, bank.blkCipher);
           const tBase = (idx + step) * 4;
           colsFlat[tBase] += bank.blkSigns[0] * ((k >>> bank.blkShifts[0]) & 255);
@@ -450,29 +480,40 @@ export function serializeAndEncryptBytecode(mainProto, buildLayout) {
       }
     }
 
-    // Content-bound structural checksum (hashes c0[1], c0[mid], c0[n] + jt[1] + metadata)
-    const midIdx = codeLen > 0 ? Math.floor((codeLen + 1) / 2) - 1 : 0;
-    const cSample =
-      codeLen > 0
-        ? luaMod65536(colsFlat[0]) +
-          luaMod65536(colsFlat[midIdx * 4]) * 3 +
-          luaMod65536(colsFlat[(codeLen - 1) * 4]) * 7
-        : 0;
-    const jtSample = jtWords.length > 0 ? jtWords[0] % 65536 : 0;
-
-    const pTag =
+    // 4. Full-Stride Rolling Content Checksum across ALL 4 bytecode columns, ALL JT words & Vault bytes
+    let pTag =
       (protoKey * pTagM1 +
         codeLen * pTagM2 +
         proto.maxReg * pTagM3 +
         proto.numParams +
-        jtWords.length * pTagM4 +
-        cSample * 131 +
-        jtSample * 257) %
+        jtWords.length * pTagM4) %
       4294967296;
+
+    const cStep = codeLen > 128 ? Math.floor(codeLen / 128) : 1;
+    for (let i = 0; i < codeLen; i += cStep) {
+      const b = i * 4;
+      const w4 =
+        luaMod65536(colsFlat[b]) +
+        luaMod65536(colsFlat[b + 1]) * 3 +
+        luaMod65536(colsFlat[b + 2]) * 5 +
+        luaMod65536(colsFlat[b + 3]) * 7;
+      pTag = (pTag * pTagStepMul + w4) % 4294967296;
+    }
+
+    for (let i = 0; i < jtWords.length; i++) {
+      pTag = (pTag * pTagStepMul + (jtWords[i] % 65536)) % 4294967296;
+    }
+
+    const vLen = vaultBuf.length;
+    const vStep = vLen > 64 ? Math.floor(vLen / 64) : 1;
+    for (let i = 0; i < vLen; i += vStep) {
+      pTag = (pTag * pTagStepMul + vaultBuf[i]) % 4294967296;
+    }
 
     const childRegMask = isRoot ? 0 : pTag & 0xff;
     const childVmMask = isRoot ? 0 : (pTag >>> 8) & 0x3ff;
 
+    // 5. Write header
     for (const field of buildLayout.headerOrder) {
       if (field === 'numParams') w.writeVarUint(proto.numParams);
       else if (field === 'isVararg') w.writeByte(proto.isVararg ? 1 : 0);
@@ -485,30 +526,19 @@ export function serializeAndEncryptBytecode(mainProto, buildLayout) {
       }
     }
 
+    // 6. Write sections in randomized order
     for (const section of buildLayout.sectionOrder) {
       if (section === 'consts') {
-        const vault = new ByteWriter(Math.max(64, proto.consts.length * 16));
-        const leadNoise = rng.int(2, 6);
-        for (let z = 0; z < leadNoise; z++) vault.writeByte(rng.int(0, 256));
-
-        w.writeVarUint(proto.consts.length);
-        for (let ci = 1; ci <= proto.consts.length; ci++) {
-          const c = proto.consts[ci - 1];
-          if (c.type === 'nil') {
-            w.writeByte(tags.nil);
-          } else if (c.type === 'bool') {
-            w.writeByte(c.value ? tags.true : tags.false);
-          } else if (c.type === 'num') {
-            w.writeByte(tags.num);
-            f64Scratch.writeDoubleLE(c.value, 0);
-            writeVaultEntry(vault, w, f64Scratch, true, ci, protoKey, protoVk);
-          } else if (c.type === 'str') {
-            w.writeByte(tags.str);
-            writeVaultEntry(vault, w, c.bytes, false, ci, protoKey, protoVk);
+        w.writeVarUint(constRecords.length);
+        for (let i = 0; i < constRecords.length; i++) {
+          const rec = constRecords[i];
+          w.writeByte(rec.tag);
+          if (rec.tag === tags.str || rec.tag === tags.num) {
+            w.writeVarUint(rec.off);
+            w.writeVarUint(rec.packedLen);
+            w.writeVarUint(rec.salt);
           }
         }
-
-        const vaultBuf = vault.toBuffer();
         w.writeVarUint(vaultBuf.length);
         w.writeBuffer(vaultBuf);
       } else if (section === 'jt') {
