@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import {
   BUILTIN_GLOBAL_OPS,
+  STANDARD_GLOBAL_SET,
   finalizeOpcodeLayout,
   initProtoVk,
   stepVk,
@@ -467,6 +468,11 @@ function fuseBlockSuperinstructions(insts) {
   return out;
 }
 
+/**
+ * Super-Flow Block Transformer (v3.2):
+ * - DECRYPT_BLK encrypts full physical span (BOTH head & tail of superinstructions!)
+ * - Differential edge-keyed FLOW_GO (targetSalt XOR srcVk2)
+ */
 function transformBlocks(
   rawCode,
   buildLayout,
@@ -690,20 +696,16 @@ function transformBlocks(
       }
     }
 
+    // Encrypt full physical span (including FUSED_TAIL) so superoperators are never exposed in plaintext
     if (profile.enableBlockEncrypt && !blk.isPrologue && !blk.isDeadTail) {
       const encryptPhysSpan = blk.endsWithCondJump ? preFallthroughLen : blk.insts.length;
-      let encLogicalCount = 0;
-      for (let k = 0; k < encryptPhysSpan; k++) {
-        if (!blk.insts[k].isFusedTail) encLogicalCount++;
-      }
-
-      if (encLogicalCount >= profile.minBlockEncryptLen) {
+      if (encryptPhysSpan >= profile.minBlockEncryptLen) {
         const rawSeed = crypto.randomInt(0x1000, 0x1fffffff);
         const maskedSeed = (rawSeed ^ postPrologueVk ^ blk.blockVk2) >>> 0;
         blk.insts.unshift({
           opName: 'DECRYPT_BLK',
           a: maskedSeed,
-          b: encLogicalCount,
+          b: encryptPhysSpan,
           c: 0,
           encryptSeed: rawSeed,
           encryptPhysSpan,
@@ -1075,6 +1077,7 @@ export function compileChunkToBytecode(chunk, buildLayout) {
     const regBase = crypto.randomInt(7, 96);
     const code = [];
     const consts = [];
+    const constMeta = [null]; // 1-based usage tracker for one-shot sensitive string wiping
     const constCache = new Map();
     const protos = [];
     const upvalues = [];
@@ -1087,6 +1090,12 @@ export function compileChunkToBytecode(chunk, buildLayout) {
     let inDeadCode = false;
     let slicedStringsCount = 0;
     const loopStack = [];
+
+    function trackGlobalAccess(name) {
+      if (!inDeadCode && !STANDARD_GLOBAL_SET.has(name)) {
+        buildLayout.needsDynamicEnv = true;
+      }
+    }
 
     function reserveMaxReg(r) {
       if (r > maxReg) maxReg = r;
@@ -1104,6 +1113,16 @@ export function compileChunkToBytecode(chunk, buildLayout) {
 
     function emit(opName, a = 0, b = 0, c = 0) {
       stats.instructions++;
+      if (!inDeadCode) {
+        if (CONST_B_OPS.has(opName) && constMeta[b]) {
+          constMeta[b].refCount++;
+          if (loopDepth > 0) constMeta[b].inLoop = true;
+        }
+        if (CONST_C_OPS.has(opName) && constMeta[c]) {
+          constMeta[c].refCount++;
+          if (loopDepth > 0) constMeta[c].inLoop = true;
+        }
+      }
       code.push({
         opName,
         a,
@@ -1145,6 +1164,7 @@ export function compileChunkToBytecode(chunk, buildLayout) {
       if (constCache.has(key)) return constCache.get(key);
       consts.push({ type: 'num', value: Number(val) });
       const idx = consts.length;
+      constMeta[idx] = { refCount: 0, inLoop: false };
       constCache.set(key, idx);
       stats.constants++;
       return idx;
@@ -1156,6 +1176,7 @@ export function compileChunkToBytecode(chunk, buildLayout) {
       if (constCache.has(key)) return constCache.get(key);
       consts.push({ type: 'bool', value: b });
       const idx = consts.length;
+      constMeta[idx] = { refCount: 0, inLoop: false };
       constCache.set(key, idx);
       stats.constants++;
       return idx;
@@ -1165,8 +1186,9 @@ export function compileChunkToBytecode(chunk, buildLayout) {
       const arr = Array.from(bytes);
       const key = `str:${arr.join(',')}`;
       if (constCache.has(key)) return constCache.get(key);
-      consts.push({ type: 'str', bytes: arr });
+      consts.push({ type: 'str', bytes: arr, oneShot: false });
       const idx = consts.length;
+      constMeta[idx] = { refCount: 0, inLoop: false };
       constCache.set(key, idx);
       stats.constants++;
       return idx;
@@ -1207,12 +1229,12 @@ export function compileChunkToBytecode(chunk, buildLayout) {
       return addAsciiConst(pickRandom(DECOY_STRINGS));
     }
 
-    // Distributed Silent Anti-Tamper: each KEY_STEP carries a random C-closure probe index (1..14)
+    // Distributed Silent Anti-Tamper: each KEY_STEP carries a random C-closure probe index (1..27)
     let postPrologueVk = initProtoVk(buildLayout.vKey, protoKey, buildLayout.vkInitMul);
     const keyStepCount = Math.max(1, profile.keyStepCount ?? 3);
     for (let ks = 0; ks < keyStepCount; ks++) {
       const salt = crypto.randomInt(1000, 0x1fffffff);
-      const probeIdx = crypto.randomInt(1, 15);
+      const probeIdx = crypto.randomInt(1, 28);
       emit('KEY_STEP', salt, probeIdx, 0);
       postPrologueVk = stepVk(
         postPrologueVk,
@@ -1582,6 +1604,7 @@ export function compileChunkToBytecode(chunk, buildLayout) {
           } else if (Object.prototype.hasOwnProperty.call(BUILTIN_GLOBAL_OPS, resolved.name)) {
             emit(BUILTIN_GLOBAL_OPS[resolved.name], destReg, 0, 0);
           } else {
+            trackGlobalAccess(resolved.name);
             const k = addAsciiConst(resolved.name);
             emit('GETGLOBAL', destReg, k, 0);
           }
@@ -1599,6 +1622,7 @@ export function compileChunkToBytecode(chunk, buildLayout) {
                 freeTo(baseTemp);
                 break;
               }
+              trackGlobalAccess(resolved.name);
               emit('GETGFIELD', destReg, addAsciiConst(resolved.name), addAsciiConst(expr.property));
               break;
             }
@@ -1730,6 +1754,7 @@ export function compileChunkToBytecode(chunk, buildLayout) {
                 resolved.kind === 'global' &&
                 !Object.prototype.hasOwnProperty.call(BUILTIN_GLOBAL_OPS, resolved.name)
               ) {
+                trackGlobalAccess(resolved.name);
                 const argReg = compileExprToReg(expr.args[0]);
                 emit('CALLG1', outReg, addAsciiConst(resolved.name), argReg);
                 freeTo(baseTemp);
@@ -1841,6 +1866,7 @@ export function compileChunkToBytecode(chunk, buildLayout) {
               lookupVar(expr.base.name).kind === 'global' &&
               !Object.prototype.hasOwnProperty.call(BUILTIN_GLOBAL_OPS, expr.base.name)
             ) {
+              trackGlobalAccess(expr.base.name);
               emit('GETGSELF', funcReg, addAsciiConst(expr.base.name), k);
             } else {
               const objReg = compileExprToReg(expr.base);
@@ -1869,6 +1895,7 @@ export function compileChunkToBytecode(chunk, buildLayout) {
               lookupVar(expr.base.name).kind === 'global' &&
               !Object.prototype.hasOwnProperty.call(BUILTIN_GLOBAL_OPS, expr.base.name)
             ) {
+              trackGlobalAccess(expr.base.name);
               emit('GETGSELF', funcReg, addAsciiConst(expr.base.name), k);
             } else {
               const objReg = compileExprToReg(expr.base);
@@ -1899,6 +1926,7 @@ export function compileChunkToBytecode(chunk, buildLayout) {
               lookupVar(expr.base.name).kind === 'global' &&
               !Object.prototype.hasOwnProperty.call(BUILTIN_GLOBAL_OPS, expr.base.name)
             ) {
+              trackGlobalAccess(expr.base.name);
               emit('GETGSELF', funcReg, addAsciiConst(expr.base.name), k);
             } else {
               const objReg = compileExprToReg(expr.base);
@@ -1931,6 +1959,7 @@ export function compileChunkToBytecode(chunk, buildLayout) {
             lookupVar(expr.base.name).kind === 'global' &&
             !Object.prototype.hasOwnProperty.call(BUILTIN_GLOBAL_OPS, expr.base.name)
           ) {
+            trackGlobalAccess(expr.base.name);
             emit('GETGSELF', funcReg, addAsciiConst(expr.base.name), k);
           } else {
             const objReg = compileExprToReg(expr.base);
@@ -2215,6 +2244,7 @@ export function compileChunkToBytecode(chunk, buildLayout) {
             } else if (resolved.kind === 'upval') {
               emit('SETUPVAL', fnReg, resolved.index, 0);
             } else {
+              trackGlobalAccess(resolved.name);
               emit('SETGLOBAL', fnReg, addAsciiConst(resolved.name), 0);
             }
           } else if (stmt.target.type === 'MemberExpression') {
@@ -2244,6 +2274,7 @@ export function compileChunkToBytecode(chunk, buildLayout) {
               } else if (r.kind === 'upval') {
                 emit('SETUPVAL', valReg, r.index, 0);
               } else {
+                trackGlobalAccess(r.name);
                 emit('SETGLOBAL', valReg, addAsciiConst(r.name), 0);
               }
               freeTo(stmtBase);
@@ -2309,6 +2340,7 @@ export function compileChunkToBytecode(chunk, buildLayout) {
               } else if (r.kind === 'upval') {
                 emit('SETUPVAL', valReg, r.index, 0);
               } else {
+                trackGlobalAccess(r.name);
                 emit('SETGLOBAL', valReg, addAsciiConst(r.name), 0);
               }
             } else if (pt.kind === 'field') {
@@ -2350,7 +2382,10 @@ export function compileChunkToBytecode(chunk, buildLayout) {
             const curValReg = allocReg();
             if (r.kind === 'local') emit('GETBOX', curValReg, r.entry.reg, 0);
             else if (r.kind === 'upval') emit(r.boxed ? 'GETUPVALB' : 'GETUPVAL', curValReg, r.index, 0);
-            else emit('GETGLOBAL', curValReg, addAsciiConst(r.name), 0);
+            else {
+              trackGlobalAccess(r.name);
+              emit('GETGLOBAL', curValReg, addAsciiConst(r.name), 0);
+            }
 
             if (kBinOp) {
               emit(kBinOp, curValReg, curValReg, addNumConst(rhsConst));
@@ -2361,7 +2396,10 @@ export function compileChunkToBytecode(chunk, buildLayout) {
 
             if (r.kind === 'local') emit('SETBOX', curValReg, r.entry.reg, 0);
             else if (r.kind === 'upval') emit('SETUPVAL', curValReg, r.index, 0);
-            else emit('SETGLOBAL', curValReg, addAsciiConst(r.name), 0);
+            else {
+              trackGlobalAccess(r.name);
+              emit('SETGLOBAL', curValReg, addAsciiConst(r.name), 0);
+            }
           } else if (t.type === 'MemberExpression') {
             const objReg = compileExprToReg(t.base);
             const curValReg = allocReg();
@@ -2607,6 +2645,17 @@ export function compileChunkToBytecode(chunk, buildLayout) {
       isRoot ? profile.maxOpaqueBlocks : crypto.randomInt(1, 3),
     );
     emit('RETURN', regBase, 0, 0);
+
+    // Mark single-use top-level strings as oneShot so Vault wipes them immediately after decryption
+    if (isRoot) {
+      for (let ci = 1; ci <= consts.length; ci++) {
+        const c = consts[ci - 1];
+        const meta = constMeta[ci];
+        if (c && c.type === 'str' && meta && meta.refCount === 1 && !meta.inLoop) {
+          c.oneShot = true;
+        }
+      }
+    }
 
     let deadTailStartPc = null;
     if (isRoot) {
