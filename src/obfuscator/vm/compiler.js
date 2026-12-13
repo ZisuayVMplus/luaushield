@@ -467,12 +467,6 @@ function fuseBlockSuperinstructions(insts) {
   return out;
 }
 
-/**
- * Super-Flow Block Transformer (v3.0):
- * - True on-the-fly DECRYPT_BLK (zero in-place bytecode mutation, guaranteed blkRem == 0 at every branch/exit)
- * - Differential edge-keyed FLOW_GO (targetSalt XOR srcVk2)
- * - Per-block vk2 drives dynamic fetch masking in serializer & runtime
- */
 function transformBlocks(
   rawCode,
   buildLayout,
@@ -659,7 +653,6 @@ function transformBlocks(
       }
     }
 
-    // Track pre-fallthrough length so on-the-fly DECRYPT_BLK stops strictly at any conditional jump
     const preFallthroughLen = blk.insts.length;
 
     if (blk.fallsThrough) {
@@ -1214,12 +1207,12 @@ export function compileChunkToBytecode(chunk, buildLayout) {
       return addAsciiConst(pickRandom(DECOY_STRINGS));
     }
 
-    // Distributed Silent Anti-Tamper: each KEY_STEP carries a random C-closure probe index (1..8)
+    // Distributed Silent Anti-Tamper: each KEY_STEP carries a random C-closure probe index (1..14)
     let postPrologueVk = initProtoVk(buildLayout.vKey, protoKey, buildLayout.vkInitMul);
     const keyStepCount = Math.max(1, profile.keyStepCount ?? 3);
     for (let ks = 0; ks < keyStepCount; ks++) {
       const salt = crypto.randomInt(1000, 0x1fffffff);
-      const probeIdx = crypto.randomInt(1, 9);
+      const probeIdx = crypto.randomInt(1, 15);
       emit('KEY_STEP', salt, probeIdx, 0);
       postPrologueVk = stepVk(
         postPrologueVk,
