@@ -6,6 +6,8 @@ export const B85_BASE_CODES = Object.freeze(
 );
 export const B85_BASE_ALPHABET = B85_BASE_CODES.map((c) => String.fromCharCode(c)).join('');
 
+export const C_CLOSURE_SIG = ((91 * 65536 + 67 * 256 + 93) ^ (3 << 24)) >>> 0;
+
 export const BUILTIN_GLOBAL_OPS = Object.freeze({
   game: 'LOAD_GAME',
   workspace: 'LOAD_WS',
@@ -23,23 +25,20 @@ export const BUILTIN_GLOBAL_OPS = Object.freeze({
   table: 'LOAD_TBL',
 });
 
-// Standard Roblox/Luau globals captured directly as locals (enables 100% Luau SafeEnv without getfenv)
-export const STANDARD_GLOBALS = Object.freeze([
+// Immutable Roblox/Luau standard globals safe to capture directly into U.env when read-only
+export const IMMUTABLE_STD_GLOBALS = Object.freeze([
   'game', 'workspace', 'Instance', 'Vector3', 'Vector2', 'CFrame', 'Color3',
   'UDim2', 'UDim', 'TweenInfo', 'Enum', 'DateTime', 'BrickColor', 'Random',
   'NumberRange', 'NumberSequence', 'ColorSequence', 'Rect', 'Ray', 'Font',
-  'task', 'math', 'string', 'bit32', 'table', 'buffer', 'coroutine', 'os',
-  'utf8', 'print', 'warn', 'pairs', 'ipairs', 'typeof', 'tick', 'time',
-  'select', 'rawget', 'rawset', 'rawequal', 'assert', 'tonumber', 'tostring',
-  'type', 'next', 'error', 'getmetatable', 'setmetatable', 'unpack',
-  'loadstring', 'script', '_G', 'shared', 'wait', 'spawn', 'delay',
+  'RaycastParams', 'OverlapParams', 'PhysicalProperties', 'Region3', 'Axes',
+  'Faces', 'SharedTable', 'task', 'math', 'string', 'bit32', 'table',
+  'buffer', 'coroutine', 'os', 'utf8', 'print', 'warn', 'pairs', 'ipairs',
+  'typeof', 'tick', 'time', 'select', 'rawget', 'rawset', 'rawequal',
+  'assert', 'tonumber', 'tostring', 'type', 'next', 'error', 'getmetatable',
+  'setmetatable', 'unpack', 'newproxy', 'require', 'wait', 'spawn', 'delay',
 ]);
 
-export const STANDARD_GLOBAL_SET = new Set([
-  ...STANDARD_GLOBALS,
-  'pcall',
-  'xpcall',
-]);
+export const IMMUTABLE_STD_SET = new Set(IMMUTABLE_STD_GLOBALS);
 
 export const SUPER_OP_NAMES = Object.freeze([
   'FUSE_LOADK2',
@@ -228,7 +227,7 @@ export const VM_DENSITY_PROFILES = Object.freeze({
     rootMinConsts: 24,
     rootExtraConsts: [6, 10],
     childExtraConsts: [3, 6],
-    decoyCffStates: 8,
+    trapCffStates: 4,
     jtDecoyCount: 14,
     shuffleBlocks: true,
     enableBlockEncrypt: true,
@@ -263,7 +262,7 @@ export const VM_DENSITY_PROFILES = Object.freeze({
     rootMinConsts: 38,
     rootExtraConsts: [10, 18],
     childExtraConsts: [6, 12],
-    decoyCffStates: 10,
+    trapCffStates: 5,
     jtDecoyCount: 26,
     shuffleBlocks: true,
     enableBlockEncrypt: true,
@@ -298,7 +297,7 @@ export const VM_DENSITY_PROFILES = Object.freeze({
     rootMinConsts: 60,
     rootExtraConsts: [18, 28],
     childExtraConsts: [10, 18],
-    decoyCffStates: 12,
+    trapCffStates: 6,
     jtDecoyCount: 36,
     shuffleBlocks: true,
     enableBlockEncrypt: true,
@@ -331,6 +330,11 @@ function shuffleArray(arr) {
     [copy[i], copy[j]] = [copy[j], copy[i]];
   }
   return copy;
+}
+
+export function rotl32(x, r) {
+  const u = x >>> 0;
+  return ((u << r) | (u >>> (32 - r))) >>> 0;
 }
 
 function deriveProceduralBase85Alphabet(seed, mul, inc) {
@@ -394,6 +398,20 @@ export function initProtoVk(vKey, protoKey, vkInitMul) {
 export function stepVk(vk, salt, vkStepMul, vkStepAdd, vkStepShift) {
   const next = (vk * vkStepMul + vkStepAdd + salt) % 536870912;
   return ((next ^ (next >>> vkStepShift)) & 0x1fffffff) >>> 0;
+}
+
+/**
+ * Exact algebraic inverse of y = (x ^ (x >>> sh)) & 0x1fffffff on 29-bit integers.
+ * Enables independent per-bank FLOW_GO key schedules to converge cleanly to any target block's vk2.
+ */
+export function invXorRshift29(y, sh) {
+  let x = y & 0x1fffffff;
+  let s = sh;
+  while (s < 29) {
+    x = (x ^ (x >>> s)) & 0x1fffffff;
+    s *= 2;
+  }
+  return x >>> 0;
 }
 
 export function computeFetchDeltas(vk2, fc) {
@@ -476,6 +494,21 @@ function buildVmBank(bankIndex, stateId, profile, polySet) {
 
   const colPerm = shuffleArray([0, 1, 2, 3]);
 
+  // Genuinely independent per-bank vk1, vk2, JT, and "[C]" signature parameters
+  const vk1StepMul = 2 * crypto.randomInt(32768, 262140) + 1;
+  const vk1StepAdd = crypto.randomInt(0x10000, 0x1fffffff);
+  const vk1StepShift = crypto.randomInt(7, 17);
+
+  const vk2StepMul = 2 * crypto.randomInt(32768, 262140) + 1;
+  const vk2StepAdd = crypto.randomInt(0x10000, 0x1fffffff);
+  const vk2StepShift = crypto.randomInt(7, 17);
+
+  const jtMask = crypto.randomInt(0x100000, 0x3fffffff);
+  const jtStep = 2 * crypto.randomInt(100, 50000) + 1;
+
+  const sigMask = crypto.randomInt(0x100000, 0x7fffffff);
+  const sigEnc = (C_CLOSURE_SIG ^ sigMask) >>> 0;
+
   // Independent per-bank fetch masking shifts, signs & lane permutation
   const fetchCfg = {
     shOp: crypto.randomInt(5, 14),
@@ -491,19 +524,13 @@ function buildVmBank(bankIndex, stateId, profile, polySet) {
   ];
   const fetchDeltaPerm = shuffleArray([1, 2, 3]);
 
-  // Independent per-bank stream cipher, bit-shifts, signs & tail-shift offset
+  // Independent per-bank stream cipher, bit-shifts & signs
   const blkCipher = createStreamCipherConfig();
   const blkShifts = [
     crypto.randomInt(0, 4),
     crypto.randomInt(6, 10),
     crypto.randomInt(12, 16),
     crypto.randomInt(18, 22),
-  ];
-  const blkTailShifts = [
-    crypto.randomInt(2, 6),
-    crypto.randomInt(8, 12),
-    crypto.randomInt(14, 18),
-    crypto.randomInt(19, 22),
   ];
   const blkSigns = [
     crypto.randomInt(0, 2) === 0 ? 1 : -1,
@@ -512,32 +539,35 @@ function buildVmBank(bankIndex, stateId, profile, polySet) {
     crypto.randomInt(0, 2) === 0 ? 1 : -1,
   ];
 
-  // Independent per-bank UNPACK_INST masks (full 32-bit uA packs non-linear 16-bit wireId + 16-bit P0)
+  // Independent per-bank UNPACK_INST masks + 32-bit rotation (encrypts all 32 bits including top 3 bits of opcode!)
   const unpackMaskA = crypto.randomInt(0x1000000, 0x7fffffff);
   const unpackMaskB = crypto.randomInt(0x1000, 0xfffff);
   const unpackMaskC = crypto.randomInt(0x1000, 0xfffff);
   const unpackBias = crypto.randomInt(131, 509);
   const unpackShiftB = crypto.randomInt(2, 7);
   const unpackShiftC = crypto.randomInt(7, 10);
-
-  // Per-bank additive/XOR obfuscation masks for shared key schedule constants (eliminates identical literals across banks)
-  const kSplit = {
-    vk1AddSplit: crypto.randomInt(0x1000, 0x00ffffff),
-    vk2AddSplit: crypto.randomInt(0x1000, 0x00ffffff),
-    jtMaskXor: crypto.randomInt(0x10000, 0x1fffffff),
-  };
+  const unpackRot = crypto.randomInt(3, 16);
 
   return {
     bankIndex,
     stateId,
     colPerm,
+    vk1StepMul,
+    vk1StepAdd,
+    vk1StepShift,
+    vk2StepMul,
+    vk2StepAdd,
+    vk2StepShift,
+    jtMask,
+    jtStep,
+    sigMask,
+    sigEnc,
     fetchCfg,
     fetchSign,
     fetchDeltaPerm,
     mbaMode: bankIndex % 3,
     blkCipher,
     blkShifts,
-    blkTailShifts,
     blkSigns,
     unpackMaskA,
     unpackMaskB,
@@ -545,7 +575,7 @@ function buildVmBank(bankIndex, stateId, profile, polySet) {
     unpackBias,
     unpackShiftB,
     unpackShiftC,
-    kSplit,
+    unpackRot,
     allSlots,
     opAliases,
     decoySlots,
@@ -611,6 +641,7 @@ export function createBuildLayout(rawDensity = 'max') {
     'regBase',
     'protoKey',
     'entryVm',
+    'vkBind',
   ]);
   const sectionOrder = shuffleArray(['consts', 'code', 'upvalues', 'protos', 'jt']);
 
@@ -633,10 +664,11 @@ export function createBuildLayout(rawDensity = 'max') {
     'protos',
     'pKey',
     'entryVm',
+    'vkBind',
     'blob',
     'blobSalt',
   ];
-  const protoSlotCap = crypto.randomInt(21, 29);
+  const protoSlotCap = crypto.randomInt(22, 30);
   const slotIndices = shuffleArray(Array.from({ length: protoSlotCap }, (_, i) => i + 1));
   const protoSlots = {};
   slotNames.forEach((n, i) => {
@@ -662,16 +694,10 @@ export function createBuildLayout(rawDensity = 'max') {
   const arxByteStep = 2 * crypto.randomInt(5, 117) + 1;
 
   const vKey = crypto.randomInt(0x100000, 0x1fffffff);
-  const vkInitMul = 2 * crypto.randomInt(32768, 524280) + 1;
-  const vkStepMul = 2 * crypto.randomInt(32768, 524280) + 1;
-  const vkStepAdd = crypto.randomInt(0x10000, 0x1fffffff);
-  const vkStepShift = crypto.randomInt(7, 17);
+  const vkInitMul = 2 * crypto.randomInt(32768, 262140) + 1;
 
   const vKey2 = crypto.randomInt(0x100000, 0x1fffffff);
-  const vk2InitMul = 2 * crypto.randomInt(32768, 524280) + 1;
-  const vk2StepMul = 2 * crypto.randomInt(32768, 524280) + 1;
-  const vk2StepAdd = crypto.randomInt(0x10000, 0x1fffffff);
-  const vk2StepShift = crypto.randomInt(7, 17);
+  const vk2InitMul = 2 * crypto.randomInt(32768, 262140) + 1;
 
   const hookA = crypto.randomInt(1000, 65000);
   const hookB = crypto.randomInt(1000, 65000);
@@ -686,7 +712,8 @@ export function createBuildLayout(rawDensity = 'max') {
     b85Alpha,
     outerCipher,
     vmBanks,
-    needsDynamicEnv: false,
+    readGlobals: new Set(),
+    writtenGlobals: new Set(),
     allSlots: vmBanks[0].allSlots,
     opAliases: vmBanks[0].opAliases,
     decoySlots: vmBanks[0].decoySlots,
@@ -714,15 +741,9 @@ export function createBuildLayout(rawDensity = 'max') {
     vKey,
     storedVKey: 0,
     vkInitMul,
-    vkStepMul,
-    vkStepAdd,
-    vkStepShift,
     vKey2,
     storedVKey2: 0,
     vk2InitMul,
-    vk2StepMul,
-    vk2StepAdd,
-    vk2StepShift,
     hookA,
     hookB,
     hookExp: hookA ^ hookB,
@@ -750,8 +771,8 @@ export function createBuildLayout(rawDensity = 'max') {
 }
 
 /**
- * Assigns non-linear, strictly increasing 16-bit wire IDs (zero arithmetic stride/base!)
- * with frequency-weighted hot/cold tiering.
+ * Assigns non-linear, strictly increasing 16-bit wire IDs (zero arithmetic stride/base)
+ * with frequency-weighted hot/cold tiering per VM bank.
  */
 export function finalizeOpcodeLayout(buildLayout, mainProto) {
   const { vmBanks } = buildLayout;
@@ -772,7 +793,6 @@ export function finalizeOpcodeLayout(buildLayout, mainProto) {
     const hotAtLow = crypto.randomInt(0, 2) === 0;
     const ordered = hotAtLow ? [...hotTier, ...coldTier] : [...coldTier, ...hotTier];
 
-    // Strictly increasing non-linear 16-bit wire IDs (fits cleanly < 65535)
     let wireCursor = crypto.randomInt(600, 2400);
     const maxStep = Math.max(24, Math.floor((62000 - wireCursor) / Math.max(1, ordered.length)));
     ordered.forEach((slot, idx) => {
