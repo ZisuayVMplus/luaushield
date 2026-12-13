@@ -43,6 +43,11 @@ function rotl32(x, r) {
   return ((u << r) | (u >>> (32 - r))) >>> 0;
 }
 
+function luaMod65536(n) {
+  const m = n % 65536;
+  return m < 0 ? m + 65536 : m;
+}
+
 /**
  * LSB-first Base85 encoder (4 bytes -> 5 chars, tail rem bytes -> rem + 1 chars).
  * Decodes directly via buffer.writeu32 in Luau with zero escape sequences.
@@ -143,7 +148,7 @@ class ByteWriter {
 
 /**
  * Computes full ARX integrity hash + intermediate checkpoints for data-dependent CFF transitions.
- * Includes 8-function C-closure probe + behavioral pcall(error, tbl, 0) verification.
+ * Includes 14-function C-closure probe (no debug=nil bypass) + behavioral pcall(error, tbl, 0) verification.
  */
 function computeArxIntegrityHash(bytes, buildLayout, rng) {
   const {
@@ -192,12 +197,13 @@ function computeArxIntegrityHash(bytes, buildLayout, rng) {
   h = mixWord(h, charProbe >>> 0);
   buildLayout.arxFinHash = h;
 
-  // 8-function C-closure probe (bxor, breadu8, sbyte, pcall, error, tunpack, breadstr, getmt)
-  for (let i = 0; i < 8; i++) {
+  // 14-function C-closure probe:
+  // bxor, breadu8, sbyte, pcall, error, tunpack, breadstr, getmt,
+  // bwriteu8, breadf64, bcopy, schar, band, dbgInfo
+  for (let i = 0; i < 14; i++) {
     h = mixWord(h, C_CLOSURE_SIG);
   }
 
-  // Behavioral pcall(error, sentinelTbl, 0) + environment identity check
   const behavToken = rng.int(0x100000, 0x7fffffff);
   buildLayout.behavToken = behavToken;
   h = mixWord(h, behavToken >>> 0);
@@ -279,10 +285,6 @@ export function serializeAndEncryptBytecode(mainProto, buildLayout) {
     }
   }
 
-  /**
-   * Writes a string or float64 constant into the per-proto encrypted Vault with
-   * 4-mode byte scrambling (0=direct, 1=reverse, 2=half-rotate, 3=reverse+half-rotate).
-   */
   function writeVaultEntry(vault, w, rawBytes, isNum, ci, protoKey, protoVk) {
     const padBefore = rng.int(1, 5);
     for (let z = 0; z < padBefore; z++) vault.writeByte(rng.int(0, 256));
@@ -329,14 +331,143 @@ export function serializeAndEncryptBytecode(mainProto, buildLayout) {
     const protoKey = proto.protoKey;
     const protoVk = (proto.postPrologueVk ?? 0) >>> 0;
     const jtList = proto.jt || [];
+    const codeLen = proto.code.length;
 
-    // Per-prototype structural tag (root folds into protoMix; child protos bind regBase & entryVm)
+    // Precompute encrypted JT words so actual JT content folds into pTag
+    const jtWords = new Uint32Array(jtList.length);
+    for (let idx = 0; idx < jtList.length; idx++) {
+      const entry = jtList[idx];
+      const jtIdx = idx + 1;
+      const packed = (((entry.stateId & 0x3ff) << 20) | (entry.targetPc & 0xfffff)) >>> 0;
+      const stepWord = (jtIdx * jtStep) % 1073741824;
+      const mask = ((protoVk ^ entry.targetVk2 ^ jtMask ^ stepWord) & 0x3fffffff) >>> 0;
+      jtWords[idx] = (packed ^ mask) >>> 0;
+    }
+
+    // Precompute 4-column bytecode matrix so actual instruction content folds into pTag
+    const colsFlat = new Float64Array(codeLen * 4);
+    const phys = [0, 0, 0];
+
+    // Pass 1: Write per-bank sparse wire opcode + permuted operands
+    for (let idx = 0; idx < codeLen; idx++) {
+      const inst = proto.code[idx];
+      const bank = vmBanks[inst.vmIdx ?? 0];
+      const slotObj = bank.allSlots[inst.slot];
+      const perm = inst.isFusedTail && slotObj.perm2 ? slotObj.perm2 : slotObj.perm;
+
+      phys[perm[0]] = inst.a;
+      phys[perm[1]] = inst.b;
+      phys[perm[2]] = inst.c;
+
+      const base = idx * 4;
+      colsFlat[base + bank.colPerm[0]] = inst.op;
+      colsFlat[base + bank.colPerm[1]] = phys[0];
+      colsFlat[base + bank.colPerm[2]] = phys[1];
+      colsFlat[base + bank.colPerm[3]] = phys[2];
+    }
+
+    // Pass 1.5: Wrap eligible instructions with per-bank dual-key UNPACK_INST
+    for (let idx = 0; idx < codeLen; idx++) {
+      const inst = proto.code[idx];
+      if (!inst.canUnpack) continue;
+
+      const bank = vmBanks[inst.vmIdx ?? 0];
+      const base = idx * 4;
+      const origRawOp = inst.rawOpId;
+      const origP0 = colsFlat[base + bank.colPerm[1]];
+      const origP1 = colsFlat[base + bank.colPerm[2]];
+      const origP2 = colsFlat[base + bank.colPerm[3]];
+
+      if (
+        origRawOp < 0 || origRawOp > 255 ||
+        origP0 < -128 || origP0 > 1047000 ||
+        origP1 < -128 || origP1 > 1047000 ||
+        origP2 < -128 || origP2 > 1047000
+      ) {
+        continue;
+      }
+
+      const combinedVk = (protoVk ^ (inst.blockVk2 ?? 0)) >>> 0;
+      const packed0 =
+        (((origRawOp & 0xff) << 20) | ((origP0 + bank.unpackBias) & 0xfffff)) >>> 0;
+      const uA = (packed0 ^ (combinedVk & 0x0fffffff) ^ bank.unpackMaskA) >>> 0;
+      const uB =
+        (((origP1 + bank.unpackBias) & 0xfffff) ^
+          ((combinedVk >>> bank.unpackShiftB) & 0xfffff) ^
+          bank.unpackMaskB) >>>
+        0;
+      const uC =
+        (((origP2 + bank.unpackBias) & 0xfffff) ^
+          ((combinedVk >>> bank.unpackShiftC) & 0xfffff) ^
+          bank.unpackMaskC) >>>
+        0;
+
+      const uList = bank.opAliases.UNPACK_INST;
+      const uSlotIdx = uList.length === 1 ? uList[0] : uList[rng.int(0, uList.length)];
+      const uSlot = bank.allSlots[uSlotIdx];
+      const uPerm = uSlot.perm;
+
+      phys[uPerm[0]] = uA;
+      phys[uPerm[1]] = uB;
+      phys[uPerm[2]] = uC;
+
+      colsFlat[base + bank.colPerm[0]] = uSlot.wireId;
+      colsFlat[base + bank.colPerm[1]] = phys[0];
+      colsFlat[base + bank.colPerm[2]] = phys[1];
+      colsFlat[base + bank.colPerm[3]] = phys[2];
+    }
+
+    // Pass 1.75: Per-block dynamic fetch masking
+    for (let idx = 0; idx < codeLen; idx++) {
+      const inst = proto.code[idx];
+      const bank = vmBanks[inst.vmIdx ?? 0];
+      const d = computeFetchDeltas(inst.blockVk2 ?? 0, fetchCfg);
+      const base = idx * 4;
+
+      colsFlat[base + bank.colPerm[0]] += bank.fetchSign[0] * d[0];
+      colsFlat[base + bank.colPerm[1]] += bank.fetchSign[1] * d[bank.fetchDeltaPerm[0]];
+      colsFlat[base + bank.colPerm[2]] += bank.fetchSign[2] * d[bank.fetchDeltaPerm[1]];
+      colsFlat[base + bank.colPerm[3]] += bank.fetchSign[3] * d[bank.fetchDeltaPerm[2]];
+    }
+
+    // Pass 2: True on-the-fly per-bank block encryption
+    for (let idx = 0; idx < codeLen; idx++) {
+      const inst = proto.code[idx];
+      if (inst.opName === 'DECRYPT_BLK' && typeof inst.encryptSeed === 'number') {
+        const bank = vmBanks[inst.vmIdx ?? 0];
+        let k = inst.encryptSeed >>> 0;
+        const physSpan = inst.encryptPhysSpan ?? inst.b;
+        for (let step = 1; step <= physSpan; step++) {
+          const targetInst = proto.code[idx + step];
+          if (!targetInst || targetInst.isFusedTail) continue;
+          k = stepStreamCipher(k, bank.blkCipher);
+          const tBase = (idx + step) * 4;
+          colsFlat[tBase] += bank.blkSigns[0] * ((k >>> bank.blkShifts[0]) & 255);
+          colsFlat[tBase + 1] += bank.blkSigns[1] * ((k >>> bank.blkShifts[1]) & 255);
+          colsFlat[tBase + 2] += bank.blkSigns[2] * ((k >>> bank.blkShifts[2]) & 255);
+          colsFlat[tBase + 3] += bank.blkSigns[3] * ((k >>> bank.blkShifts[3]) & 255);
+        }
+      }
+    }
+
+    // Content-bound structural checksum (hashes c0[1], c0[mid], c0[n] + jt[1] + metadata)
+    const midIdx = codeLen > 0 ? Math.floor((codeLen + 1) / 2) - 1 : 0;
+    const cSample =
+      codeLen > 0
+        ? luaMod65536(colsFlat[0]) +
+          luaMod65536(colsFlat[midIdx * 4]) * 3 +
+          luaMod65536(colsFlat[(codeLen - 1) * 4]) * 7
+        : 0;
+    const jtSample = jtWords.length > 0 ? jtWords[0] % 65536 : 0;
+
     const pTag =
       (protoKey * pTagM1 +
-        proto.code.length * pTagM2 +
+        codeLen * pTagM2 +
         proto.maxReg * pTagM3 +
         proto.numParams +
-        jtList.length * pTagM4) %
+        jtWords.length * pTagM4 +
+        cSample * 131 +
+        jtSample * 257) %
       4294967296;
 
     const childRegMask = isRoot ? 0 : pTag & 0xff;
@@ -381,125 +512,12 @@ export function serializeAndEncryptBytecode(mainProto, buildLayout) {
         w.writeVarUint(vaultBuf.length);
         w.writeBuffer(vaultBuf);
       } else if (section === 'jt') {
-        w.writeVarUint(jtList.length);
-        for (let idx = 0; idx < jtList.length; idx++) {
-          const entry = jtList[idx];
-          const jtIdx = idx + 1;
-          const packed = (((entry.stateId & 0x3ff) << 20) | (entry.targetPc & 0xfffff)) >>> 0;
-          const stepWord = (jtIdx * jtStep) % 1073741824;
-          const mask = ((protoVk ^ entry.targetVk2 ^ jtMask ^ stepWord) & 0x3fffffff) >>> 0;
-          w.writeVarUint((packed ^ mask) >>> 0);
+        w.writeVarUint(jtWords.length);
+        for (let idx = 0; idx < jtWords.length; idx++) {
+          w.writeVarUint(jtWords[idx]);
         }
       } else if (section === 'code') {
-        const codeLen = proto.code.length;
         w.writeVarUint(codeLen);
-
-        const colsFlat = new Float64Array(codeLen * 4);
-        const phys = [0, 0, 0];
-
-        // Pass 1: Write per-bank sparse wire opcode + permuted operands
-        for (let idx = 0; idx < codeLen; idx++) {
-          const inst = proto.code[idx];
-          const bank = vmBanks[inst.vmIdx ?? 0];
-          const slotObj = bank.allSlots[inst.slot];
-          const perm = inst.isFusedTail && slotObj.perm2 ? slotObj.perm2 : slotObj.perm;
-
-          phys[perm[0]] = inst.a;
-          phys[perm[1]] = inst.b;
-          phys[perm[2]] = inst.c;
-
-          const base = idx * 4;
-          colsFlat[base + bank.colPerm[0]] = inst.op;
-          colsFlat[base + bank.colPerm[1]] = phys[0];
-          colsFlat[base + bank.colPerm[2]] = phys[1];
-          colsFlat[base + bank.colPerm[3]] = phys[2];
-        }
-
-        // Pass 1.5: Wrap eligible instructions with per-bank dual-key UNPACK_INST
-        for (let idx = 0; idx < codeLen; idx++) {
-          const inst = proto.code[idx];
-          if (!inst.canUnpack) continue;
-
-          const bank = vmBanks[inst.vmIdx ?? 0];
-          const base = idx * 4;
-          const origRawOp = inst.rawOpId;
-          const origP0 = colsFlat[base + bank.colPerm[1]];
-          const origP1 = colsFlat[base + bank.colPerm[2]];
-          const origP2 = colsFlat[base + bank.colPerm[3]];
-
-          if (
-            origRawOp < 0 || origRawOp > 255 ||
-            origP0 < -128 || origP0 > 1047000 ||
-            origP1 < -128 || origP1 > 1047000 ||
-            origP2 < -128 || origP2 > 1047000
-          ) {
-            continue;
-          }
-
-          const combinedVk = (protoVk ^ (inst.blockVk2 ?? 0)) >>> 0;
-          const packed0 =
-            (((origRawOp & 0xff) << 20) | ((origP0 + bank.unpackBias) & 0xfffff)) >>> 0;
-          const uA = (packed0 ^ (combinedVk & 0x0fffffff) ^ bank.unpackMaskA) >>> 0;
-          const uB =
-            (((origP1 + bank.unpackBias) & 0xfffff) ^
-              ((combinedVk >>> bank.unpackShiftB) & 0xfffff) ^
-              bank.unpackMaskB) >>>
-            0;
-          const uC =
-            (((origP2 + bank.unpackBias) & 0xfffff) ^
-              ((combinedVk >>> bank.unpackShiftC) & 0xfffff) ^
-              bank.unpackMaskC) >>>
-            0;
-
-          const uList = bank.opAliases.UNPACK_INST;
-          const uSlotIdx = uList.length === 1 ? uList[0] : uList[rng.int(0, uList.length)];
-          const uSlot = bank.allSlots[uSlotIdx];
-          const uPerm = uSlot.perm;
-
-          phys[uPerm[0]] = uA;
-          phys[uPerm[1]] = uB;
-          phys[uPerm[2]] = uC;
-
-          colsFlat[base + bank.colPerm[0]] = uSlot.wireId;
-          colsFlat[base + bank.colPerm[1]] = phys[0];
-          colsFlat[base + bank.colPerm[2]] = phys[1];
-          colsFlat[base + bank.colPerm[3]] = phys[2];
-        }
-
-        // Pass 1.75: Per-block dynamic fetch masking (vk2-driven deltas + per-bank sign/lane permutation)
-        for (let idx = 0; idx < codeLen; idx++) {
-          const inst = proto.code[idx];
-          const bank = vmBanks[inst.vmIdx ?? 0];
-          const d = computeFetchDeltas(inst.blockVk2 ?? 0, fetchCfg);
-          const base = idx * 4;
-
-          colsFlat[base + bank.colPerm[0]] += bank.fetchSign[0] * d[0];
-          colsFlat[base + bank.colPerm[1]] += bank.fetchSign[1] * d[bank.fetchDeltaPerm[0]];
-          colsFlat[base + bank.colPerm[2]] += bank.fetchSign[2] * d[bank.fetchDeltaPerm[1]];
-          colsFlat[base + bank.colPerm[3]] += bank.fetchSign[3] * d[bank.fetchDeltaPerm[2]];
-        }
-
-        // Pass 2: True on-the-fly per-bank block encryption (skips FUSED_TAIL; never mutated back in VM)
-        for (let idx = 0; idx < codeLen; idx++) {
-          const inst = proto.code[idx];
-          if (inst.opName === 'DECRYPT_BLK' && typeof inst.encryptSeed === 'number') {
-            const bank = vmBanks[inst.vmIdx ?? 0];
-            let k = inst.encryptSeed >>> 0;
-            const physSpan = inst.encryptPhysSpan ?? inst.b;
-            for (let step = 1; step <= physSpan; step++) {
-              const targetInst = proto.code[idx + step];
-              if (!targetInst || targetInst.isFusedTail) continue;
-              k = stepStreamCipher(k, bank.blkCipher);
-              const tBase = (idx + step) * 4;
-              colsFlat[tBase] += bank.blkSigns[0] * ((k >>> bank.blkShifts[0]) & 255);
-              colsFlat[tBase + 1] += bank.blkSigns[1] * ((k >>> bank.blkShifts[1]) & 255);
-              colsFlat[tBase + 2] += bank.blkSigns[2] * ((k >>> bank.blkShifts[2]) & 255);
-              colsFlat[tBase + 3] += bank.blkSigns[3] * ((k >>> bank.blkShifts[3]) & 255);
-            }
-          }
-        }
-
-        // Pass 3: Zigzag VarInt serialization with rolling offsets
         for (let idx = 0; idx < codeLen; idx++) {
           const pc = idx + 1;
           const base = idx * 4;
@@ -559,7 +577,6 @@ export function serializeAndEncryptBytecode(mainProto, buildLayout) {
   buildLayout.storedVKey2 = (buildLayout.vKey2 ^ (finalKeyWord2 & 0x1fffffff)) >>> 0;
   buildLayout.storedStrSboxSeed = (strSboxSeed ^ finalKeyWord2) >>> 0;
 
-  // Dynamic Fisher-Yates S-Box
   const sbox = new Uint8Array(256);
   for (let i = 0; i < 256; i++) sbox[i] = i;
   let s = buildLayout.sboxSeed;
@@ -571,7 +588,6 @@ export function serializeAndEncryptBytecode(mainProto, buildLayout) {
     sbox[j] = tmp;
   }
 
-  // Custom 4-Lane ARX-SBox + CBC Outer Cipher
   let oa = outerCipher.seeds[0] >>> 0;
   let ob = outerCipher.seeds[1] >>> 0;
   let oc = outerCipher.seeds[2] >>> 0;
