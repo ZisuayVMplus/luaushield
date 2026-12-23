@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import {
   BUILTIN_GLOBAL_OPS,
+  C_PROBE_COUNT,
   finalizeOpcodeLayout,
   initProtoVk,
   invXorRshift29,
@@ -1252,12 +1253,12 @@ export function compileChunkToBytecode(chunk, buildLayout) {
       return addAsciiConst(pickRandom(DECOY_STRINGS));
     }
 
-    // Distributed Silent Anti-Tamper: KEY_STEP uses entryBank's independent vk1 schedule & random probe (1..39)
+    // Distributed Silent Anti-Tamper: KEY_STEP uses entryBank's independent vk1 schedule & random probe (1..C_PROBE_COUNT)
     let postPrologueVk = (initProtoVk(buildLayout.vKey, protoKey, buildLayout.vkInitMul) ^ vkSalt) >>> 0;
     const keyStepCount = Math.max(1, profile.keyStepCount ?? 3);
     for (let ks = 0; ks < keyStepCount; ks++) {
       const salt = crypto.randomInt(1000, 0x1fffffff);
-      const probeIdx = crypto.randomInt(1, 40);
+      const probeIdx = crypto.randomInt(1, C_PROBE_COUNT + 1);
       const behavMode = ks === keyStepCount - 1 ? 1 : 0;
       emit('KEY_STEP', salt, probeIdx, behavMode);
       postPrologueVk = stepVk(
