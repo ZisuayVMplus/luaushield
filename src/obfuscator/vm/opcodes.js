@@ -7,6 +7,7 @@ export const B85_BASE_CODES = Object.freeze(
 export const B85_BASE_ALPHABET = B85_BASE_CODES.map((c) => String.fromCharCode(c)).join('');
 
 export const C_CLOSURE_SIG = ((91 * 65536 + 67 * 256 + 93) ^ (3 << 24)) >>> 0;
+export const C_PROBE_COUNT = 41;
 
 export const BUILTIN_GLOBAL_OPS = Object.freeze({
   game: 'LOAD_GAME',
@@ -31,7 +32,7 @@ export const IMMUTABLE_STD_GLOBALS = Object.freeze([
   'UDim2', 'UDim', 'TweenInfo', 'Enum', 'DateTime', 'BrickColor', 'Random',
   'NumberRange', 'NumberSequence', 'ColorSequence', 'Rect', 'Ray', 'Font',
   'RaycastParams', 'OverlapParams', 'PhysicalProperties', 'Region3', 'Axes',
-  'Faces', 'SharedTable', 'task', 'math', 'string', 'bit32', 'table',
+  'Faces', 'SharedTable', 'Path2DControlPoint', 'task', 'math', 'string', 'bit32', 'table',
   'buffer', 'coroutine', 'os', 'utf8', 'print', 'warn', 'pairs', 'ipairs',
   'typeof', 'tick', 'time', 'select', 'rawget', 'rawset', 'rawequal',
   'assert', 'tonumber', 'tostring', 'type', 'next', 'error', 'getmetatable',
