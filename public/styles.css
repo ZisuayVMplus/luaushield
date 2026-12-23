@@ -602,3 +602,603 @@ body {
     flex-basis: 100%;
   }
 }
+
+/* =========================================================
+   Janangkan — Christmas Edition 2026 (Decoration Layer Only)
+   Preserves original layout, sizing, typography, and logic.
+   Delete this entire section to revert styles to original.
+   ========================================================= */
+
+:root {
+  --xmas-red: #C62828;
+  --xmas-red-dark: #9E1F1F;
+  --xmas-green: #166534;
+  --xmas-green-glow: rgba(22, 101, 52, 0.55);
+  --xmas-snow: #F8FAFC;
+  --xmas-gold: #D4AF37;
+  --xmas-ice: #A5D8FF;
+}
+
+[data-theme="dark"] {
+  --xmas-flake: rgba(248, 250, 252, 0.88);
+  --xmas-flake-glyph: rgba(165, 216, 255, 0.72);
+  --xmas-flake-glow: 0 0 6px rgba(165, 216, 255, 0.45);
+  --xmas-wire: rgba(212, 175, 55, 0.22);
+  --xmas-badge-bg: rgba(24, 24, 28, 0.92);
+  --xmas-badge-border: rgba(212, 175, 55, 0.42);
+  --xmas-badge-text: #F8FAFC;
+  --xmas-badge-shadow: 0 0 14px rgba(212, 175, 55, 0.14), inset 0 1px 0 rgba(248, 250, 252, 0.06);
+  --xmas-ambient:
+    radial-gradient(ellipse 46% 24% at 15% 0%, rgba(198, 40, 40, 0.09), transparent 70%),
+    radial-gradient(ellipse 46% 24% at 85% 0%, rgba(22, 101, 52, 0.10), transparent 70%),
+    radial-gradient(ellipse 36% 22% at 50% 0%, rgba(212, 175, 55, 0.06), transparent 72%);
+  --xmas-side-opacity: 0.22;
+  --xmas-topbar-flake-opacity: 0.2;
+}
+
+[data-theme="light"] {
+  --xmas-flake: rgba(125, 186, 238, 0.72);
+  --xmas-flake-glyph: rgba(110, 172, 224, 0.62);
+  --xmas-flake-glow: 0 0 4px rgba(165, 216, 255, 0.65);
+  --xmas-wire: rgba(22, 101, 52, 0.24);
+  --xmas-badge-bg: #F8FAFC;
+  --xmas-badge-border: rgba(212, 175, 55, 0.6);
+  --xmas-badge-text: #09090b;
+  --xmas-badge-shadow: 0 2px 10px rgba(198, 40, 40, 0.08), inset 0 1px 0 rgba(255, 255, 255, 0.9);
+  --xmas-ambient:
+    radial-gradient(ellipse 48% 24% at 15% 0%, rgba(198, 40, 40, 0.045), transparent 70%),
+    radial-gradient(ellipse 48% 24% at 85% 0%, rgba(22, 101, 52, 0.055), transparent 70%),
+    radial-gradient(ellipse 40% 24% at 50% 0%, rgba(165, 216, 255, 0.14), transparent 72%);
+  --xmas-side-opacity: 0.16;
+  --xmas-topbar-flake-opacity: 0.28;
+}
+
+/* Subtle ambient glow preserving original body background */
+body {
+  background-image: var(--xmas-ambient);
+  background-repeat: no-repeat;
+  background-attachment: fixed;
+}
+
+/* Keep main app cleanly layered between background decor and modal */
+.app-shell {
+  position: relative;
+  z-index: 1;
+}
+
+/* ---------------------------------------------------------
+   1. Background Decor (Wide-screen trees & corner snowflakes)
+   --------------------------------------------------------- */
+.xmas-backdrop-decor {
+  position: fixed;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+  user-select: none;
+  overflow: hidden;
+}
+
+.xmas-side-tree {
+  position: fixed;
+  bottom: 0;
+  width: 92px;
+  height: auto;
+  opacity: var(--xmas-side-opacity);
+  pointer-events: none;
+}
+
+.xmas-side-tree.left {
+  left: 8px;
+}
+
+.xmas-side-tree.right {
+  right: 8px;
+}
+
+.xmas-bg-flake {
+  position: fixed;
+  width: 56px;
+  height: 56px;
+  opacity: var(--xmas-side-opacity);
+  color: var(--xmas-ice);
+  pointer-events: none;
+}
+
+.xmas-bg-flake.top-left {
+  top: 44px;
+  left: 6px;
+}
+
+.xmas-bg-flake.top-right {
+  top: 44px;
+  right: 6px;
+}
+
+/* Hide side margin ornaments when viewport matches .app-shell width */
+@media (max-width: 1620px) {
+  .xmas-side-tree,
+  .xmas-bg-flake {
+    display: none;
+  }
+}
+
+/* ---------------------------------------------------------
+   2. Top-Edge Christmas Fairy Lights
+   --------------------------------------------------------- */
+.xmas-lights {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 14px;
+  z-index: 40;
+  display: flex;
+  justify-content: space-around;
+  align-items: flex-start;
+  pointer-events: none;
+  user-select: none;
+  overflow: hidden;
+}
+
+.xmas-lights::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 1px;
+  background: var(--xmas-wire);
+}
+
+.xmas-lights span {
+  position: relative;
+  width: 5px;
+  height: 8px;
+  margin-top: 3px;
+  border-radius: 45% 45% 60% 60%;
+  opacity: 0.85;
+  will-change: opacity;
+  animation: xmas-twinkle 3.2s ease-in-out infinite;
+}
+
+.xmas-lights span::before {
+  content: "";
+  position: absolute;
+  top: -3px;
+  left: 1px;
+  width: 3px;
+  height: 3px;
+  border-radius: 1px;
+  background: rgba(113, 113, 122, 0.7);
+}
+
+.xmas-lights span:nth-child(4n + 1) {
+  background: var(--xmas-red);
+  box-shadow: 0 2px 8px rgba(198, 40, 40, 0.75);
+  animation-delay: 0s;
+}
+
+.xmas-lights span:nth-child(4n + 2) {
+  background: var(--xmas-gold);
+  box-shadow: 0 2px 8px rgba(212, 175, 55, 0.75);
+  animation-delay: 0.8s;
+}
+
+.xmas-lights span:nth-child(4n + 3) {
+  background: var(--xmas-green);
+  box-shadow: 0 2px 9px rgba(34, 165, 92, 0.7);
+  animation-delay: 1.6s;
+}
+
+.xmas-lights span:nth-child(4n) {
+  background: var(--xmas-ice);
+  box-shadow: 0 2px 8px rgba(165, 216, 255, 0.8);
+  animation-delay: 2.4s;
+}
+
+@keyframes xmas-twinkle {
+  0%, 100% {
+    opacity: 0.92;
+  }
+  50% {
+    opacity: 0.36;
+  }
+}
+
+/* ---------------------------------------------------------
+   3. Gentle CSS Snowfall (GPU-composited, click-through)
+   --------------------------------------------------------- */
+.xmas-snow {
+  position: fixed;
+  inset: 0;
+  z-index: 30;
+  pointer-events: none;
+  user-select: none;
+  overflow: hidden;
+}
+
+.xmas-snow i {
+  position: absolute;
+  top: -16px;
+  left: var(--x, 50%);
+  width: var(--s, 3px);
+  height: var(--s, 3px);
+  border-radius: 50%;
+  background: var(--xmas-flake);
+  box-shadow: var(--xmas-flake-glow);
+  opacity: var(--o, 0.35);
+  font-style: normal;
+  will-change: transform;
+  animation: xmas-fall var(--d, 14s) linear var(--delay, 0s) infinite;
+}
+
+/* Four delicate snowflake glyphs mixed into the falling snow */
+.xmas-snow i:nth-child(4),
+.xmas-snow i:nth-child(8),
+.xmas-snow i:nth-child(13),
+.xmas-snow i:nth-child(17) {
+  width: auto;
+  height: auto;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+}
+
+.xmas-snow i:nth-child(4)::before,
+.xmas-snow i:nth-child(8)::before,
+.xmas-snow i:nth-child(13)::before,
+.xmas-snow i:nth-child(17)::before {
+  content: "❄";
+  display: block;
+  font-size: var(--s, 11px);
+  line-height: 1;
+  color: var(--xmas-flake-glyph);
+  text-shadow: var(--xmas-flake-glow);
+}
+
+.xmas-snow i:nth-child(1)  { --x: 4%;  --s: 3px;   --o: 0.34; --d: 15s; --delay: -2s;  --drift: 16px; }
+.xmas-snow i:nth-child(2)  { --x: 11%; --s: 2px;   --o: 0.28; --d: 19s; --delay: -9s;  --drift: -14px; }
+.xmas-snow i:nth-child(3)  { --x: 18%; --s: 4px;   --o: 0.30; --d: 13s; --delay: -5s;  --drift: 20px; }
+.xmas-snow i:nth-child(4)  { --x: 24%; --s: 11px;  --o: 0.26; --d: 21s; --delay: -11s; --drift: -18px; }
+.xmas-snow i:nth-child(5)  { --x: 31%; --s: 2.5px; --o: 0.36; --d: 16s; --delay: -4s;  --drift: 12px; }
+.xmas-snow i:nth-child(6)  { --x: 38%; --s: 3.5px; --o: 0.28; --d: 14s; --delay: -12s; --drift: -16px; }
+.xmas-snow i:nth-child(7)  { --x: 46%; --s: 2px;   --o: 0.32; --d: 18s; --delay: -7s;  --drift: 14px; }
+.xmas-snow i:nth-child(8)  { --x: 53%; --s: 10px;  --o: 0.24; --d: 22s; --delay: -3s;  --drift: 20px; }
+.xmas-snow i:nth-child(9)  { --x: 61%; --s: 3px;   --o: 0.34; --d: 15s; --delay: -8s;  --drift: -15px; }
+.xmas-snow i:nth-child(10) { --x: 67%; --s: 2.5px; --o: 0.28; --d: 17s; --delay: -1s;  --drift: 12px; }
+.xmas-snow i:nth-child(11) { --x: 73%; --s: 4px;   --o: 0.30; --d: 14s; --delay: -10s; --drift: -18px; }
+.xmas-snow i:nth-child(12) { --x: 79%; --s: 2px;   --o: 0.34; --d: 20s; --delay: -6s;  --drift: 16px; }
+.xmas-snow i:nth-child(13) { --x: 84%; --s: 12px;  --o: 0.22; --d: 24s; --delay: -14s; --drift: -16px; }
+.xmas-snow i:nth-child(14) { --x: 89%; --s: 3px;   --o: 0.32; --d: 16s; --delay: -4s;  --drift: 14px; }
+.xmas-snow i:nth-child(15) { --x: 94%; --s: 2.5px; --o: 0.30; --d: 18s; --delay: -13s; --drift: -12px; }
+.xmas-snow i:nth-child(16) { --x: 28%; --s: 3px;   --o: 0.24; --d: 19s; --delay: -16s; --drift: 18px; }
+.xmas-snow i:nth-child(17) { --x: 64%; --s: 10px;  --o: 0.20; --d: 23s; --delay: -15s; --drift: -14px; }
+.xmas-snow i:nth-child(18) { --x: 42%; --s: 3.5px; --o: 0.26; --d: 17s; --delay: -11s; --drift: 16px; }
+
+@keyframes xmas-fall {
+  0% {
+    transform: translate3d(0, -4vh, 0);
+  }
+  25% {
+    transform: translate3d(var(--drift), 24vh, 0);
+  }
+  50% {
+    transform: translate3d(calc(var(--drift) * -0.6), 52vh, 0);
+  }
+  75% {
+    transform: translate3d(var(--drift), 80vh, 0);
+  }
+  100% {
+    transform: translate3d(0, 106vh, 0);
+  }
+}
+
+/* ---------------------------------------------------------
+   4. Topbar Accents, Badge & Snowflake Decorations
+   --------------------------------------------------------- */
+.topbar {
+  position: relative;
+  z-index: 2;
+  box-shadow: 0 0 24px rgba(165, 216, 255, 0.04);
+}
+
+/* Hairline festive shimmer across topbar edge (0px layout impact) */
+.topbar::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 12px;
+  right: 12px;
+  height: 1.5px;
+  border-radius: 999px;
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    rgba(198, 40, 40, 0.55) 20%,
+    rgba(212, 175, 55, 0.55) 50%,
+    rgba(22, 101, 52, 0.55) 80%,
+    transparent 100%
+  );
+  pointer-events: none;
+}
+
+.brand-mark {
+  position: relative;
+  box-shadow: 0 0 0 1px rgba(212, 175, 55, 0.42), 0 0 14px rgba(198, 40, 40, 0.16);
+}
+
+/* Micro festive ornament glint on corner of brand mark */
+.brand-mark::after {
+  content: "";
+  position: absolute;
+  top: -2px;
+  right: -2px;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--xmas-red);
+  box-shadow: 0 0 0 1.5px var(--surface), 0 0 8px rgba(198, 40, 40, 0.7);
+  pointer-events: none;
+}
+
+/* Subtle snowflake accents in empty topbar areas (desktop only) */
+.xmas-topbar-flake {
+  position: absolute;
+  top: 50%;
+  width: 18px;
+  height: 18px;
+  color: var(--xmas-ice);
+  opacity: var(--xmas-topbar-flake-opacity);
+  transform: translate(-50%, -50%);
+  pointer-events: none;
+  user-select: none;
+}
+
+.xmas-topbar-flake.left {
+  left: 28%;
+}
+
+.xmas-topbar-flake.right {
+  left: 64%;
+}
+
+@media (max-width: 1120px) {
+  .xmas-topbar-flake {
+    display: none;
+  }
+}
+
+/* "Christmas Edition 2026" badge — zero impact on header height/layout */
+.xmas-badge {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  z-index: 5;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 11px;
+  border-radius: 999px;
+  border: 1px solid var(--xmas-badge-border);
+  background: var(--xmas-badge-bg);
+  color: var(--xmas-badge-text);
+  box-shadow: var(--xmas-badge-shadow);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.2;
+  letter-spacing: 0.01em;
+  white-space: nowrap;
+  pointer-events: none;
+  user-select: none;
+}
+
+.xmas-badge-tree {
+  flex-shrink: 0;
+  display: block;
+}
+
+/* On tablet & mobile, seat the badge cleanly in the 12px gap below topbar */
+@media (max-width: 1024px) {
+  .xmas-badge {
+    top: calc(100% + 6px);
+    padding: 2px 9px;
+    font-size: 9.5px;
+    gap: 5px;
+  }
+
+  .xmas-badge-tree {
+    width: 10px;
+    height: 12px;
+  }
+}
+
+/* Protection pill gets a Pine Green glowing dot */
+.protection-pill {
+  border-color: rgba(22, 101, 52, 0.35);
+}
+
+.protection-pill .dot {
+  background: var(--xmas-green);
+  box-shadow: 0 0 0 2px rgba(22, 101, 52, 0.25), 0 0 8px rgba(34, 165, 92, 0.65);
+  animation: xmas-dot-pulse 2.8s ease-in-out infinite;
+}
+
+@keyframes xmas-dot-pulse {
+  0%, 100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.55;
+  }
+}
+
+/* ---------------------------------------------------------
+   5. Selective Button & Control Accents (Same Exact Sizes)
+   --------------------------------------------------------- */
+/* Obfuscate button — refined Christmas Red + Gold sheen */
+#obfBtn.btn-primary,
+#copyApiKeyBtn.btn-primary {
+  background: linear-gradient(135deg, var(--xmas-red) 0%, var(--xmas-red-dark) 100%);
+  color: var(--xmas-snow);
+  border-color: rgba(212, 175, 55, 0.38);
+  box-shadow: 0 0 14px rgba(198, 40, 40, 0.22);
+}
+
+#obfBtn.btn-primary:hover:not(:disabled),
+#copyApiKeyBtn.btn-primary:hover:not(:disabled) {
+  background: linear-gradient(135deg, #d32f2f 0%, var(--xmas-red) 100%);
+  border-color: rgba(212, 175, 55, 0.72);
+  box-shadow: 0 0 18px rgba(198, 40, 40, 0.34), 0 0 6px rgba(212, 175, 55, 0.24);
+}
+
+/* Get API Key button — subtle Gold accent */
+#openApiKeyBtn.btn-outline {
+  border-color: rgba(212, 175, 55, 0.48);
+}
+
+#openApiKeyBtn.btn-outline svg {
+  color: var(--xmas-gold);
+}
+
+#openApiKeyBtn.btn-outline:hover:not(:disabled) {
+  border-color: var(--xmas-gold);
+  background: rgba(212, 175, 55, 0.1);
+}
+
+/* Download button — subtle Pine Green accent when enabled */
+#downloadBtn.btn-outline:not(:disabled) {
+  border-color: rgba(22, 101, 52, 0.6);
+}
+
+#downloadBtn.btn-outline:not(:disabled):hover {
+  border-color: var(--xmas-green);
+  background: rgba(22, 101, 52, 0.16);
+}
+
+/* Copy button — subtle Icy Blue / Gold hover accent when enabled */
+#copyBtn.btn-outline:not(:disabled):hover {
+  border-color: rgba(212, 175, 55, 0.6);
+  background: rgba(165, 216, 255, 0.1);
+}
+
+/* Theme toggle hover subtle icy glow */
+#themeToggle.btn-icon:hover:not(:disabled) {
+  border-color: rgba(165, 216, 255, 0.55);
+  color: var(--xmas-gold);
+}
+
+/* Alert banners using inset accent bar (0px shift) */
+.alert.success {
+  border-color: rgba(22, 101, 52, 0.48);
+  box-shadow: inset 3px 0 0 var(--xmas-green);
+}
+
+.alert.error {
+  background: rgba(198, 40, 40, 0.14);
+  border-color: rgba(198, 40, 40, 0.5);
+  color: var(--text);
+  box-shadow: inset 3px 0 0 var(--xmas-red);
+}
+
+/* ---------------------------------------------------------
+   6. Workspace Panes & API Modal Subtle Festive Framing
+   --------------------------------------------------------- */
+.pane {
+  position: relative;
+}
+
+.pane::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 1.5px;
+  z-index: 2;
+  opacity: 0.68;
+  pointer-events: none;
+  background: linear-gradient(
+    90deg,
+    var(--xmas-red) 0%,
+    var(--xmas-gold) 35%,
+    var(--xmas-green) 70%,
+    var(--xmas-ice) 100%
+  );
+}
+
+.pane:focus-within {
+  border-color: rgba(165, 216, 255, 0.42);
+  box-shadow: 0 0 0 1px rgba(165, 216, 255, 0.14);
+}
+
+.pane.drag-over {
+  border-color: var(--xmas-gold);
+  box-shadow: 0 0 0 2px rgba(212, 175, 55, 0.28), 0 0 18px rgba(212, 175, 55, 0.14);
+}
+
+.modal {
+  position: relative;
+}
+
+.modal::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 2px;
+  z-index: 2;
+  pointer-events: none;
+  background: linear-gradient(
+    90deg,
+    var(--xmas-red) 0%,
+    var(--xmas-gold) 50%,
+    var(--xmas-green) 100%
+  );
+}
+
+.tab.active {
+  background: var(--xmas-red);
+  color: var(--xmas-snow);
+}
+
+#regenApiKeyBtn.btn-outline:hover:not(:disabled) {
+  border-color: rgba(22, 101, 52, 0.65);
+  background: rgba(22, 101, 52, 0.12);
+}
+
+/* ---------------------------------------------------------
+   7. Mobile Performance & Reduced Motion Accessibility
+   --------------------------------------------------------- */
+@media (max-width: 900px) {
+  /* Lighter snowfall & bulb count on mobile */
+  .xmas-snow i:nth-child(n + 10) {
+    display: none;
+  }
+
+  .xmas-lights {
+    height: 11px;
+  }
+
+  .xmas-lights span {
+    width: 4px;
+    height: 6px;
+    margin-top: 2px;
+  }
+
+  .xmas-lights span:nth-child(n + 13) {
+    display: none;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .xmas-snow {
+    display: none !important;
+  }
+
+  .xmas-lights span,
+  .protection-pill .dot {
+    animation: none !important;
+  }
+}
