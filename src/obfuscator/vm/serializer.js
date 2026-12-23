@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import {
   B85_BASE_ALPHABET,
   C_CLOSURE_SIG,
+  C_PROBE_COUNT,
   computeFetchDeltas,
   rotl32,
   stepStreamCipher,
@@ -143,7 +144,7 @@ class ByteWriter {
 
 /**
  * Computes full ARX integrity hash + intermediate checkpoints for data-dependent CFF transitions.
- * Includes 39-function multi-flag ("slaf") C-closure probe + C-boundary metamethod & behavioral traps.
+ * Includes 41-function multi-flag ("slaf") C-closure probe + stride-4 ARX + C-boundary metamethod & behavioral traps.
  */
 function computeArxIntegrityHash(bytes, buildLayout, rng) {
   const {
@@ -167,7 +168,16 @@ function computeArxIntegrityHash(bytes, buildLayout, rng) {
   }
 
   let h = arxSeed >>> 0;
-  for (let i = 0; i < bytes.length; i++) {
+  const alignedLen = bytes.length - (bytes.length % 4);
+  for (let i = 0; i < alignedLen; i += 4) {
+    const word = (bytes[i] | (bytes[i + 1] << 8) | (bytes[i + 2] << 16) | (bytes[i + 3] << 24)) >>> 0;
+    const mixedWord = (word + ((i * arxByteStep) % 4294967296)) % 4294967296;
+    h = (h ^ mixedWord) >>> 0;
+    h = (h * arxMul) % 4294967296;
+    h = (h + arxAdd) % 4294967296;
+    h = rotl32(h, arxRot1);
+  }
+  for (let i = alignedLen; i < bytes.length; i++) {
     const mixedByte = (bytes[i] + ((i * arxByteStep) & 0xff)) & 0xff;
     h = (h ^ mixedByte) >>> 0;
     h = (h * arxMul) % 4294967296;
@@ -198,8 +208,8 @@ function computeArxIntegrityHash(bytes, buildLayout, rng) {
   h = mixWord(h, charProbe >>> 0);
   buildLayout.arxFinHash = h;
 
-  // 39-function complete C-API probe (every built-in referenced by bootstrapper, deserializer, and VM)
-  for (let i = 0; i < 39; i++) {
+  // Full C-API probe (synced via C_PROBE_COUNT; includes buffer.readu32 and rawequal)
+  for (let i = 0; i < C_PROBE_COUNT; i++) {
     h = mixWord(h, C_CLOSURE_SIG);
   }
 
