@@ -5,7 +5,6 @@ import { encodeBase85 } from './serializer.js';
 const DEFAULT_WATERMARK = '--// Protected by Janangkan v3.4';
 const DEFAULT_ERROR_TAG = 'LSH';
 
-const B85_EXCLUDED_CODES = Object.freeze([34, 39, 44, 59, 91, 92, 93, 96, 124]);
 
 const ALPHA_CHARS = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ';
 const LUAU_RESERVED = new Set(['do', 'if', 'in', 'or', 'and', 'end', 'for', 'nil', 'not']);
@@ -173,6 +172,11 @@ function buildPayloadCoupledManifest(entries, b85Alpha, mHash, rng) {
   const apiInc2 = 2 * rng.int(5000, 490000) + 1;
   const apiIv = rng.int(11, 245);
   const apiStep = 2 * rng.int(5, 117) + 1;
+  for (const [label, multiplier] of [['API manifest LCG 1', apiMul1], ['API manifest LCG 2', apiMul2], ['payload hash LCG', apiMul1]]) {
+    if (!Number.isSafeInteger(0xffffffff * multiplier)) {
+      throw new RangeError(`${label} exceeds IEEE-754 safe integer precision`);
+    }
+  }
 
   const tagPool = shuffleArray(Array.from({ length: 240 }, (_, i) => i + 5), rng);
   const tpStd = tagPool[0];
@@ -260,6 +264,7 @@ export function buildLuauVmWrapper(encryptedRaw, buildLayout, options = {}) {
   const readSet = buildLayout.readGlobals || new Set();
   const writeSet = buildLayout.writtenGlobals || new Set();
 
+  const usedBuiltinGlobals = buildLayout.usedBuiltinGlobals || new Set();
   const cachedStdGlobals = [];
   const dynamicReadGlobals = [];
   const dynamicWriteGlobals = [];
@@ -267,6 +272,7 @@ export function buildLuauVmWrapper(encryptedRaw, buildLayout, options = {}) {
   for (const name of readSet) {
     if (!isValidLuaIdent(name)) continue;
     if (name === 'pcall' || name === 'xpcall') continue;
+    if (usedBuiltinGlobals.has(name)) continue;
     if (IMMUTABLE_STD_SET.has(name) && !writeSet.has(name)) {
       cachedStdGlobals.push(name);
     } else {
@@ -280,10 +286,11 @@ export function buildLuauVmWrapper(encryptedRaw, buildLayout, options = {}) {
   cachedStdGlobals.sort();
   dynamicReadGlobals.sort();
   dynamicWriteGlobals.sort();
+  const emittedCachedStdGlobals = shuffleArray(cachedStdGlobals, rng);
 
   const rawBuf = Buffer.from(encryptedRaw, 'latin1');
   const rawLen = rawBuf.length;
-  const sliceCount = rawLen < 16 ? 1 : Math.min(16, Math.max(4, Math.ceil(rawLen / 12288)));
+  const sliceCount = rawLen < 16 ? 1 : Math.min(16, Math.max(4, Math.ceil(rawLen / buildLayout.chunkSize)));
   const sliceSize = Math.max(4, Math.ceil(rawLen / sliceCount / 4) * 4);
   const payloadSlices = [];
   for (let off = 0; off < rawLen; off += sliceSize) {
@@ -325,7 +332,7 @@ export function buildLuauVmWrapper(encryptedRaw, buildLayout, options = {}) {
       : DEFAULT_ERROR_TAG;
 
   const manifestSpecs = [
-    ...cachedStdGlobals.map((name, idx) => ({ kind: 'std', slot: idx + 1, name })),
+    ...emittedCachedStdGlobals.map((name, idx) => ({ kind: 'std', slot: idx + 1, name })),
     { kind: 'str', slot: AK.sIter, value: '__iter' },
     { kind: 'str', slot: AK.sCall, value: '__call' },
     { kind: 'str', slot: AK.sErrPat, value: '^.-:%d+:%s*' },
@@ -512,6 +519,15 @@ export function buildLuauVmWrapper(encryptedRaw, buildLayout, options = {}) {
       const slt = sp(), k = sp(), prv = sp(), res = sp(), tmp = sp(), j = sp(), enc = sp(), ks = sp(), dst = sp(), sB = sp();
       const sc = buildLayout.strCipher;
       const stepLua = emitStreamStepLua(k, sc, U.bxor, U.band, U.lshift, U.rshift, M.cM29, M.cMask29);
+      const modeExpr = [
+        `${j}`,
+        `${ln}-1-${j}`,
+        `(${j}+${mid})%${ln}`,
+        `(${ln}-1-${j}+${mid})%${ln}`,
+      ];
+      const modeDecode = buildLayout.constModeOrder
+        .map((encodedMode, logicalMode) => `${logicalMode === 0 ? 'if' : 'elseif'} ${md4}==${encodedMode} then ${dst}=${modeExpr[logicalMode]};`)
+        .join('');
 
       return [
         `local ${sB}=${U.band}(${x8},15)*2+1;`,
@@ -538,7 +554,7 @@ export function buildLuauVmWrapper(encryptedRaw, buildLayout, options = {}) {
         stepLua,
         `local ${enc}=${U.breadu8}(${x2},${off}+${j});`,
         `local ${ks}=${U.band}(${U.bxor}(${U.band}(${k},${M.c255}),${U.band}(${U.rshift}(${k},${sc.keyShift}),${M.c255}),${prv}),${M.c255});`,
-        `local ${dst};if ${md4}==0 then ${dst}=${j};elseif ${md4}==1 then ${dst}=${ln}-1-${j};elseif ${md4}==2 then ${dst}=(${j}+${mid})%${ln};else ${dst}=(${ln}-1-${j}+${mid})%${ln};end;`,
+        `local ${dst};${modeDecode}else ${dst}=${j};end;`,
         `${U.bwriteu8}(${tmp},${dst},${U.kStrInvSbox}[${U.bxor}(${enc},${ks})]);`,
         `${prv}=${enc};`,
         `end;`,
@@ -1100,7 +1116,7 @@ export function buildLuauVmWrapper(encryptedRaw, buildLayout, options = {}) {
         case 'CLOSURE':
           return `${L.t1}=${L.protos}[${sB}];${L.t2}=${L.t1}[${S.uv}];${L.t3}=${U.tcreate}(#${L.t2});for ${L.i}=1,#${L.t2} do ${L.t4}=${L.t2}[${L.i}];if ${L.t4}[1]==1 then ${L.t3}[${L.i}]=${L.R}[${L.t4}[2]];else ${L.t3}[${L.i}]=${L.upvals}[${L.t4}[2]];end;end;${L.R}[${sA}]=${U.fnVm}(${L.t1},${L.t3},${L.vk1});`;
         case 'VARARG':
-          return `if ${sB}==-1 then for ${L.i}=1,${L.varargCount} do ${L.R}[${sA}+${L.i}-1]=${L.varargs}[${L.i}];end;${L.top}=${sA}+${L.varargCount}-1;else for ${L.i}=1,${sB} do ${L.R}[${sA}+${L.i}-1]=${L.i}<=${L.varargCount} and ${L.varargs}[${L.i}] or nil;end;end;`;
+          return `if ${sB}==-1 then for ${L.i}=1,${L.varargCount} do ${L.R}[${sA}+${L.i}-1]=${L.varargs}[${L.i}];end;${L.top}=${sA}+${L.varargCount}-1;else for ${L.i}=1,${sB} do if ${L.i}<=${L.varargCount} then ${L.R}[${sA}+${L.i}-1]=${L.varargs}[${L.i}];else ${L.R}[${sA}+${L.i}-1]=nil;end;end;end;`;
         case 'FORPREP':
           return `${L.R}[${sA}+1]=${U.tonum}(${L.R}[${sA}+1]);${L.R}[${sA}+2]=${U.tonum}(${L.R}[${sA}+2]);${L.R}[${sA}]=${U.tonum}(${L.R}[${sA}])-${L.R}[${sA}+2];${L.pc}=${sB};${L.blkRem}=0;`;
         case 'FORLOOP':
@@ -1354,6 +1370,7 @@ export function buildLuauVmWrapper(encryptedRaw, buildLayout, options = {}) {
     ST_DONE,
     ...TRAP_STATES
   ] = uniqueStates;
+  buildLayout.cffStateIds = [...uniqueStates];
 
   const q1End = Math.ceil(payloadSlices.length / 4);
   const q2End = Math.ceil((payloadSlices.length * 2) / 4);
@@ -1383,7 +1400,7 @@ export function buildLuauVmWrapper(encryptedRaw, buildLayout, options = {}) {
     const p = lp();
     const ex = p(), cd = p(), n = p(), c = p(), st = p(), j = p();
     const exOff = rng.int(17, 113);
-    const exList = B85_EXCLUDED_CODES.map((v) => `[${v + exOff}]=1`).join(',');
+    const exList = buildLayout.b85ExcludedCodes.map((v) => `[${v + exOff}]=1`).join(',');
     return [
       `local ${ex}={${exList}};`,
       `local ${cd},${n}={},0;`,
@@ -1479,7 +1496,7 @@ export function buildLuauVmWrapper(encryptedRaw, buildLayout, options = {}) {
       wrapPcallLua,
       globalDispatchersLua,
       `${U.kProtoCache}={};${U.kProtoRing}=${U.tcreate}(128);${U.kProtoPtr}=1;`,
-      `for ${k}=1,${cachedStdGlobals.length} do ${B.bG}[${k}]=nil;end;${B.bG}=nil;`,
+      `for ${k}=1,${emittedCachedStdGlobals.length} do ${B.bG}[${k}]=nil;end;${B.bG}=nil;`,
       `for ${k}=1,${ml} do ${mb}[${k}]=0;end;`,
       dynJump(B.bMHash, mHash, ST_ALLOC_BUF),
     ].join('');
@@ -1678,6 +1695,20 @@ export function buildLuauVmWrapper(encryptedRaw, buildLayout, options = {}) {
   const cffDispatchTree = buildCffTree(0, allCffSorted.length - 1);
 
   // 100% SafeEnv: ZERO getfenv() / setfenv() anywhere in the generated script!
+  const builtinGlobalSpecs = [
+    ['game', U.gGame], ['workspace', U.gWs], ['Instance', U.gInst], ['Vector3', U.gV3],
+    ['CFrame', U.gCf], ['Color3', U.gC3], ['UDim2', U.gU2], ['TweenInfo', U.gTi],
+    ['Enum', U.gEnum], ['task', U.gTask], ['math', U.gMath], ['string', U.gStr],
+    ['bit32', U.gBit32], ['table', U.gTbl],
+  ];
+  const builtinAssignments = builtinGlobalSpecs.filter(([name]) => usedBuiltinGlobals.has(name));
+  const builtinPrelude = [
+    `local ${builtinGlobalSpecs.map(([, id]) => id).join(',')};`,
+    builtinAssignments.length
+      ? `${builtinAssignments.map(([, id]) => id).join(',')}=${builtinAssignments.map(([name]) => name).join(',')};`
+      : '',
+  ].join('');
+
   const rawBody = [
     `return(function(${P.kA},${P.kB},...)`,
     `local ${U.bxor},${U.band},${U.rshift},${U.lshift},${U.lrotate},${U.dBor},${U.dBnot},${U.dRrot}=bit32.bxor,bit32.band,bit32.rshift,bit32.lshift,bit32.lrotate,bit32.bor,bit32.bnot,bit32.rrotate;`,
@@ -1685,8 +1716,8 @@ export function buildLuauVmWrapper(encryptedRaw, buildLayout, options = {}) {
     `local ${U.tunpack},${U.tpack},${U.tcreate},${U.tclear},${U.schar},${U.sbyte},${U.sgsub}=table.unpack,table.pack,table.create,table.clear,string.char,string.byte,string.gsub;`,
     `local ${U.tonum},${U.tostr},${U.type},${U.getmt},${U.setmt},${U.next},${U.pcall},${U.xpcall},${U.error},${U.raweq},${U.dbgInfo}=tonumber,tostring,type,getmetatable,setmetatable,next,pcall,xpcall,error,rawequal,debug and debug.info;`,
     `local ${U.coRun},${U.coCreate},${U.coResume},${U.coYield},${U.coStatus}=coroutine.running,coroutine.create,coroutine.resume,coroutine.yield,coroutine.status;`,
-    `local ${U.gGame},${U.gWs},${U.gInst},${U.gV3},${U.gCf},${U.gC3},${U.gU2},${U.gTi},${U.gEnum},${U.gTask},${U.gMath},${U.gStr},${U.gBit32},${U.gTbl}=game,workspace,Instance,Vector3,CFrame,Color3,UDim2,TweenInfo,Enum,task,math,string,bit32,table;`,
-    `local ${B.bG}={${cachedStdGlobals.join(',')}};`,
+    builtinPrelude,
+    `local ${B.bG}={${emittedCachedStdGlobals.join(',')}};`,
     `local ${M.c85}=${P.kA}-${delta85};`,
     `local ${M.c85_2}=${M.c85}*${M.c85};`,
     `local ${M.c85_3}=${M.c85_2}*${M.c85};`,
@@ -1711,12 +1742,5 @@ export function buildLuauVmWrapper(encryptedRaw, buildLayout, options = {}) {
 
   const body = options.minify ? stripSemicolons(rawBody) : rawBody;
 
-  const watermark =
-    options.watermark !== undefined
-      ? options.watermark
-      : options.banner !== undefined
-        ? options.banner
-        : DEFAULT_WATERMARK;
-
-  return watermark ? `${watermark}\n\n${body}` : body;
+  return `${DEFAULT_WATERMARK}\n\n${body}`;
 }
