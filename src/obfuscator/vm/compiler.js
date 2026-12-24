@@ -972,10 +972,14 @@ export function compileChunkToBytecode(chunk, buildLayout) {
   const stats = { functions: 0, instructions: 0, constants: 0 };
 
   function canUseBuiltinOp(name) {
-    return (
+    const canUse =
       Object.prototype.hasOwnProperty.call(BUILTIN_GLOBAL_OPS, name) &&
-      !writtenGlobals.has(name)
-    );
+      !writtenGlobals.has(name);
+    if (canUse) {
+      if (!buildLayout.usedBuiltinGlobals) buildLayout.usedBuiltinGlobals = new Set();
+      buildLayout.usedBuiltinGlobals.add(name);
+    }
+    return canUse;
   }
 
   function buildFakeProto(nestedDepth = 0) {
