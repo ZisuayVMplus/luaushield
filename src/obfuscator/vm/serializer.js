@@ -44,6 +44,14 @@ function luaMod65536(n) {
   return m < 0 ? m + 65536 : m;
 }
 
+function assertSafeProduct(label, a, b) {
+  const product = a * b;
+  if (!Number.isSafeInteger(a) || !Number.isSafeInteger(b) || !Number.isSafeInteger(product)) {
+    throw new RangeError(`${label} exceeds IEEE-754 safe integer precision`);
+  }
+  return product;
+}
+
 /**
  * LSB-first Base85 encoder (4 bytes -> 5 chars, tail rem bytes -> rem + 1 chars).
  * Decodes directly via buffer.writeu32 in Luau with zero escape sequences.
@@ -246,6 +254,7 @@ export function serializeAndEncryptBytecode(mainProto, buildLayout) {
   const pTagM3 = 2 * rng.int(7, 61) + 1;
   const pTagM4 = 2 * rng.int(11, 97) + 1;
   const pTagStepMul = 2 * rng.int(16384, 262140) + 1;
+  assertSafeProduct('pTag accumulator', 0xffffffff, pTagStepMul);
 
   buildLayout.rMod1 = rMod1;
   buildLayout.rMod2 = rMod2;
@@ -269,9 +278,12 @@ export function serializeAndEncryptBytecode(mainProto, buildLayout) {
     strSbox[i] = strSbox[j];
     strSbox[j] = tmp;
   }
+  buildLayout.strSboxSeed = strSboxSeed;
+  buildLayout.strSboxSha256 = crypto.createHash('sha256').update(strSbox).digest('hex');
 
   const protoMixSeed = rng.int(0x100000, 0x1fffffff);
   const protoMixMul = 2 * rng.int(32768, 262140) + 1;
+  assertSafeProduct('prototype mix accumulator', 0xffffffff, protoMixMul);
   buildLayout.protoMixSeed = protoMixSeed;
   buildLayout.protoMixMul = protoMixMul;
   let protoMix = protoMixSeed >>> 0;
@@ -301,10 +313,12 @@ export function serializeAndEncryptBytecode(mainProto, buildLayout) {
 
     const off = vault.len;
     const len = rawBytes.length;
-    const mode = len > 1 ? rng.int(0, 4) : 0;
+    const logicalMode = len > 1 ? rng.int(0, 4) : 0;
+    const mode = buildLayout.constModeOrder[logicalMode];
     const mid = Math.floor(len / 2);
     const salt = rng.int(1000, 0xfffff);
 
+    assertSafeProduct('constant key schedule', protoKey, strCipher.pkMul);
     const baseSeed =
       (buildLayout.strKey + protoKey * strCipher.pkMul + ci * buildLayout.strIdxStep) %
       536870912;
@@ -631,6 +645,7 @@ export function serializeAndEncryptBytecode(mainProto, buildLayout) {
   const bytes = serializeProtoToBuffer(mainProto, true);
   buildLayout.protoMix = protoMix;
 
+  assertSafeProduct('final key schedule', 0xffffffff, buildLayout.arxMul);
   const integrityHash = computeArxIntegrityHash(bytes, buildLayout, rng);
   const finalKeyWord = (integrityHash ^ protoMix) >>> 0;
   const finalKeyWord2 =
@@ -653,6 +668,7 @@ export function serializeAndEncryptBytecode(mainProto, buildLayout) {
     sbox[i] = sbox[j];
     sbox[j] = tmp;
   }
+  buildLayout.outerSboxSha256 = crypto.createHash('sha256').update(sbox).digest('hex');
 
   let oa = outerCipher.seeds[0] >>> 0;
   let ob = outerCipher.seeds[1] >>> 0;
