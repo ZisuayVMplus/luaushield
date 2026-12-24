@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import { C_PROBE_COUNT, IMMUTABLE_STD_SET } from './opcodes.js';
 import { encodeBase85 } from './serializer.js';
 
-const DEFAULT_WATERMARK = '--// Protected by Janangkan v3.4';
+const DEFAULT_WATERMARK = '-- This file was protected using Janangkan Obfuscator v3.5';
 const DEFAULT_ERROR_TAG = 'LSH';
 
 
