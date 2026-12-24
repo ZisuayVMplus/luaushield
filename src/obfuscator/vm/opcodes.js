@@ -1,8 +1,10 @@
 import crypto from 'node:crypto';
 
-const B85_EXCLUDED = new Set([34, 39, 44, 59, 91, 92, 93, 96, 124]);
+const B85_EXCLUDED_CODES = Object.freeze([34, 39, 44, 59, 91, 92, 93, 96, 124]);
+const B85_EXCLUDED = new Set(B85_EXCLUDED_CODES);
+const B85_ASCII_CODES = Object.freeze(Array.from({ length: 94 }, (_, i) => i + 33));
 export const B85_BASE_CODES = Object.freeze(
-  Array.from({ length: 94 }, (_, i) => i + 33).filter((c) => !B85_EXCLUDED.has(c)),
+  B85_ASCII_CODES.filter((c) => !B85_EXCLUDED.has(c)),
 );
 export const B85_BASE_ALPHABET = B85_BASE_CODES.map((c) => String.fromCharCode(c)).join('');
 
@@ -333,13 +335,25 @@ function shuffleArray(arr) {
   return copy;
 }
 
+function assertSafeMultiplier(name, multiplier, maxOperand = 0xffffffff) {
+  const product = multiplier * maxOperand;
+  if (!Number.isSafeInteger(multiplier) || !Number.isSafeInteger(maxOperand) || !Number.isSafeInteger(product)) {
+    throw new RangeError(`${name} may exceed IEEE-754 safe integer precision`);
+  }
+}
+
 export function rotl32(x, r) {
   const u = x >>> 0;
   return ((u << r) | (u >>> (32 - r))) >>> 0;
 }
 
-function deriveProceduralBase85Alphabet(seed, mul, inc) {
-  const codes = [...B85_BASE_CODES];
+function deriveProceduralBase85Alphabet(seed, mul, inc, excludedCodes = B85_EXCLUDED_CODES) {
+  const excluded = new Set(excludedCodes);
+  if (excluded.size !== 9 || !excluded.has(34) || !excluded.has(92)) {
+    throw new RangeError('Base85 alphabet must exclude exactly nine codes including quote and backslash');
+  }
+  const codes = B85_ASCII_CODES.filter((c) => !excluded.has(c));
+  if (codes.length !== 85) throw new RangeError('Invalid Base85 alphabet size');
   let st = seed >>> 0;
   for (let i = 84; i >= 1; i--) {
     st = (st * mul + inc) % 4294967296;
@@ -595,7 +609,13 @@ export function createBuildLayout(rawDensity = 'max') {
   const b85Seed = crypto.randomInt(100000, 0x7fffffff);
   const b85Mul = 4 * crypto.randomInt(25000, 240000) + 1;
   const b85Inc = 2 * crypto.randomInt(5000, 490000) + 1;
-  const b85Alpha = deriveProceduralBase85Alphabet(b85Seed, b85Mul, b85Inc);
+  const mandatoryExcluded = new Set([34, 92]);
+  const optionalExcluded = shuffleArray(B85_ASCII_CODES.filter((c) => !mandatoryExcluded.has(c)))
+    .slice(0, 7);
+  const b85ExcludedCodes = [34, 92, ...optionalExcluded].sort((a, b) => a - b);
+  const b85Alpha = deriveProceduralBase85Alphabet(b85Seed, b85Mul, b85Inc, b85ExcludedCodes);
+  const chunkSize = crypto.randomInt(8192, 16385);
+  const constModeOrder = shuffleArray([0, 1, 2, 3]);
 
   const bankStateIds = [];
   while (bankStateIds.length < profile.vmBanks) {
@@ -704,17 +724,39 @@ export function createBuildLayout(rawDensity = 'max') {
   const hookB = crypto.randomInt(1000, 65000);
   const hookToken = crypto.randomInt(0x100000, 0x7fffffff);
 
+  const safeMultipliers = [
+    ['Base85 shuffle', b85Mul],
+    ['outer cipher', outerCipher.mul],
+    ['string cipher', strCipher.mul],
+    ['blob cipher', blobCipher.mul],
+    ['S-box shuffle', sboxMul],
+    ['string S-box shuffle', strSboxMul],
+    ['ARX integrity', arxMul],
+    ['prototype key', vkInitMul],
+    ['prototype key 2', vk2InitMul],
+    ...vmBanks.flatMap((bank, idx) => [
+      [`VM bank ${idx} vk1`, bank.vk1StepMul],
+      [`VM bank ${idx} vk2`, bank.vk2StepMul],
+      [`VM bank ${idx} block cipher`, bank.blkCipher.mul],
+    ]),
+  ];
+  for (const [label, multiplier] of safeMultipliers) assertSafeMultiplier(label, multiplier);
+
   return {
     density,
     profile,
     b85Seed,
     b85Mul,
     b85Inc,
+    b85ExcludedCodes,
     b85Alpha,
+    chunkSize,
+    constModeOrder,
     outerCipher,
     vmBanks,
     readGlobals: new Set(),
     writtenGlobals: new Set(),
+    usedBuiltinGlobals: new Set(),
     allSlots: vmBanks[0].allSlots,
     opAliases: vmBanks[0].opAliases,
     decoySlots: vmBanks[0].decoySlots,
